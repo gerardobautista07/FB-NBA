@@ -3,35 +3,55 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import joblib
 import numpy as np
 import pandas as pd
-from sklearn.metrics import log_loss
-from sklearn.model_selection import train_test_split
 
 from models.calibration import ProbabilityCalibrator
-from models.metrics import brier_score, expected_calibration_error
+from models.first_basket_model import FirstBasketModel
 
 
-def build_features(df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
-    work = df.copy()
-    work["tip_winner_team"] = work["tip_winner_team"].fillna("UNK")
-    work["first_scorer_team"] = work["first_scorer_team"].fillna("UNK")
-    work["turnover_before_first_shot"] = work["turnover_before_first_shot"].fillna(False).astype(int)
-    work["is_free_throw"] = work["is_free_throw"].fillna(False).astype(int)
+def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    work = history_df.dropna(subset=["tip_winner_team", "first_scorer_team"]).copy()
+    work["tip_winner_team"] = work["tip_winner_team"].astype(str).str.strip()
+    work["first_scorer_team"] = work["first_scorer_team"].astype(str).str.strip()
 
-    y = (work["first_scorer_team"] == work["tip_winner_team"]).astype(int).to_numpy()
-    X = pd.get_dummies(
-        work[["tip_winner_team", "turnover_before_first_shot", "is_free_throw"]],
-        columns=["tip_winner_team"],
-        drop_first=False,
-    ).astype(float)
+    y = (work["tip_winner_team"] == work["first_scorer_team"]).astype(int).to_numpy()
+
+    # Features base consistentes con inferencia en run_slate
+    X = pd.DataFrame({
+        "is_home_tip_winner": work.get("is_home_tip_winner", pd.Series(0.5, index=work.index)).astype(float),
+        "tip_win_prob": work.get("tip_win_prob", pd.Series(0.55, index=work.index)).astype(float),
+        "team_off_rating_diff": work.get("team_off_rating_diff", pd.Series(0.0, index=work.index)).astype(float),
+        "pace_avg": work.get("pace_avg", pd.Series(99.0, index=work.index)).astype(float),
+    })
     return X, y
 
 
+def brier_score(y_true: np.ndarray, probs: np.ndarray) -> float:
+    return float(np.mean((probs - y_true) ** 2))
+
+
+def log_loss_score(y_true: np.ndarray, probs: np.ndarray, eps: float = 1e-6) -> float:
+    p = np.clip(probs, eps, 1.0 - eps)
+    return float(-np.mean(y_true * np.log(p) + (1 - y_true) * np.log(1.0 - p)))
+
+
+def expected_calibration_error(y_true: np.ndarray, probs: np.ndarray, n_bins: int = 10) -> float:
+    bins = np.linspace(0.0, 1.0, n_bins + 1)
+    ece = 0.0
+    for i in range(n_bins):
+        mask = (probs >= bins[i]) & (probs < bins[i + 1] if i < n_bins - 1 else probs <= bins[i + 1])
+        if np.any(mask):
+            ece += (np.sum(mask) / len(probs)) * abs(np.mean(probs[mask]) - np.mean(y_true[mask]))
+    return float(ece)
+
+
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Entrena baseline calibrado para First Basket.")
+    parser = argparse.ArgumentParser(description="Entrena, calibra y serializa el modelo de First Basket.")
     parser.add_argument("--input", default=Path("datos/first_basket_history.parquet"), type=Path)
     parser.add_argument("--out-dir", default=Path("modelos/first_basket_v1"), type=Path)
+    parser.add_argument("--val-ratio", default=0.20, type=float)
     args = parser.parse_args()
 
     df = (
@@ -39,47 +59,44 @@ def main() -> None:
         if args.input.suffix.lower() == ".csv"
         else pd.read_parquet(args.input)
     )
-    X, y = build_features(df)
+    X, y = build_training_frame(df)
+    if len(X) < 10:
+        raise ValueError(f"Se requieren al menos 10 juegos para entrenar; recibidos: {len(X)}")
 
-    X_train, X_val, y_train, y_val = train_test_split(
-        X, y, test_size=0.2, random_state=42, stratify=y if len(np.unique(y)) > 1 else None
-    )
+    split_idx = max(1, int(len(X) * (1.0 - args.val_ratio)))
+    X_train, y_train = X.iloc[:split_idx], y[:split_idx]
+    X_val, y_val = X.iloc[split_idx:], y[split_idx:]
 
-    try:
-        import lightgbm as lgb
+    model = FirstBasketModel().fit(X_train, y_train)
+    raw_val = model.predict_proba(X_val)
 
-        model = lgb.LGBMClassifier(
-            n_estimators=150,
-            learning_rate=0.05,
-            num_leaves=15,
-            random_state=42,
-            verbose=-1,
-        )
-        model.fit(X_train, y_train)
-        raw_val = model.predict_proba(X_val)[:, 1]
-        backend = "lightgbm"
-    except Exception:
-        from sklearn.linear_model import LogisticRegression
-
-        model = LogisticRegression(max_iter=500)
-        model.fit(X_train, y_train)
-        raw_val = model.predict_proba(X_val)[:, 1]
-        backend = "logistic_fallback"
-
-    calibrator = ProbabilityCalibrator(method="platt").fit(raw_val, y_val)
-    cal_val = calibrator.predict(raw_val)
+    has_two_classes = len(np.unique(y_val)) >= 2
+    if has_two_classes:
+        calibrator = ProbabilityCalibrator(method="platt").fit(raw_val, y_val)
+        cal_val = calibrator.predict_proba(raw_val)
+    else:
+        calibrator = None
+        cal_val = raw_val
 
     metrics = {
-        "backend": backend,
-        "rows_total": int(len(df)),
-        "val_rows": int(len(y_val)),
-        "raw_brier": brier_score(raw_val, y_val),
-        "cal_brier": brier_score(cal_val, y_val),
-        "cal_log_loss": float(log_loss(y_val, np.clip(cal_val, 1e-6, 1.0 - 1e-6))),
-        "cal_ece": expected_calibration_error(cal_val, y_val),
+        "backend": getattr(model, "backend_", "unknown"),
+        "rows_total": int(len(X)),
+        "val_rows": int(len(X_val)),
+        "calibrated": has_two_classes,
+        "raw_brier": brier_score(y_val, raw_val),
+        "cal_brier": brier_score(y_val, cal_val),
+        "cal_log_loss": log_loss_score(y_val, cal_val),
+        "cal_ece": expected_calibration_error(y_val, cal_val),
     }
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
+    bundle = {
+        "model": model,
+        "calibrator": calibrator,
+        "feature_columns": list(X.columns),
+        "metrics": metrics,
+    }
+    joblib.dump(bundle, args.out_dir / "model_bundle.joblib")
     (args.out_dir / "metrics.json").write_text(json.dumps(metrics, indent=2), encoding="utf-8")
     print(json.dumps(metrics, indent=2))
 
