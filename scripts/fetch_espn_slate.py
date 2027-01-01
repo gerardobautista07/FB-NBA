@@ -67,4 +67,80 @@ def build_espn_slate(date_str: str, include_summary: bool = True) -> pd.DataFram
         if not competitions:
             continue
         comp = competitions[0]
-        competitors = comp.
+        competitors = comp.get("competitors") or []
+
+        home_comp = next((c for c in competitors if c.get("homeAway") == "home"), None)
+        away_comp = next((c for c in competitors if c.get("homeAway") == "away"), None)
+        if not home_comp or not away_comp:
+            continue
+
+        home_team = str((home_comp.get("team") or {}).get("abbreviation") or "").strip().upper()
+        away_team = str((away_comp.get("team") or {}).get("abbreviation") or "").strip().upper()
+
+        home_center, home_starters = (
+            _extract_center_from_summary(event_id, home_team) if include_summary else ("", [])
+        )
+        away_center, away_starters = (
+            _extract_center_from_summary(event_id, away_team) if include_summary else ("", [])
+        )
+
+        status_type = ((comp.get("status") or {}).get("type") or {})
+        game_status = str(status_type.get("name") or status_type.get("state") or "STATUS_SCHEDULED")
+
+        rows.append({
+            "game_id": event_id,
+            "game_date": date_str,
+            "start_time_utc": str(event.get("date") or ""),
+            "status": game_status,
+            "home_team": home_team,
+            "away_team": away_team,
+            "home_center": home_center,
+            "away_center": away_center,
+            "home_starters": "|".join(home_starters),
+            "away_starters": "|".join(away_starters),
+            "team_off_rating_diff": 0.0,
+            "pace_avg": 99.0,
+        })
+
+    columns = [
+        "game_id",
+        "game_date",
+        "start_time_utc",
+        "status",
+        "home_team",
+        "away_team",
+        "home_center",
+        "away_center",
+        "home_starters",
+        "away_starters",
+        "team_off_rating_diff",
+        "pace_avg",
+    ]
+    return pd.DataFrame(rows, columns=columns)
+
+
+def main() -> None:
+    default_date = datetime.now(timezone.utc).strftime("%Y%m%d")
+    parser = argparse.ArgumentParser(description="Descarga calendario y alineaciones de NBA desde ESPN.")
+    parser.add_argument("--date", default=default_date, help="Fecha en formato YYYYMMDD (UTC).")
+    parser.add_argument("--no-summary", action="store_true", help="Omite consulta a endpoint summary para ir más rápido.")
+    parser.add_argument("--output", default=Path("datos/tmp/espn_slate.parquet"), type=Path)
+    args = parser.parse_args()
+
+    df = build_espn_slate(args.date, include_summary=not args.no_summary)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    if args.output.suffix.lower() == ".csv":
+        df.to_csv(args.output, index=False)
+    else:
+        df.to_parquet(args.output, index=False)
+
+    summary = {
+        "date": args.date,
+        "games_found": int(len(df)),
+        "output": str(args.output),
+    }
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
