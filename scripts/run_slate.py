@@ -6,6 +6,60 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+
+
+class _FallbackFirstBasketModel:
+    """Respaldo compatible con joblib/pickle cuando el bundle usa el modelo fallback."""
+
+    def __init__(self) -> None:
+        self.backend_ = "sklearn_logreg_fallback"
+        self.estimator = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+        self._single_class: int | None = None
+
+    def fit(self, X: pd.DataFrame, y: np.ndarray) -> "_FallbackFirstBasketModel":
+        classes = np.unique(y)
+        if len(classes) < 2:
+            self._single_class = int(classes[0])
+        else:
+            self._single_class = None
+            self.estimator.fit(X, y)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if self._single_class is not None:
+            val = 0.99 if self._single_class == 1 else 0.01
+            return np.full(len(X), val, dtype=float)
+        return self.estimator.predict_proba(X)[:, 1]
+
+
+def _load_bundle_safe(bundle_path: Path):
+    if not bundle_path.exists():
+        return None
+    try:
+        return joblib.load(bundle_path)
+    except AttributeError:
+        import sys
+
+        train_mod = sys.modules.get("scripts.train_first_basket")
+        run_mod = sys.modules.get("scripts.run_slate")
+        added_train = False
+        added_run = False
+        if train_mod is not None and not hasattr(train_mod, "_FallbackFirstBasketModel"):
+            setattr(train_mod, "_FallbackFirstBasketModel", _FallbackFirstBasketModel)
+            added_train = True
+        if run_mod is not None and not hasattr(run_mod, "_FallbackFirstBasketModel"):
+            setattr(run_mod, "_FallbackFirstBasketModel", _FallbackFirstBasketModel)
+            added_run = True
+        try:
+            return joblib.load(bundle_path)
+        finally:
+            if added_train and train_mod is not None:
+                delattr(train_mod, "_FallbackFirstBasketModel")
+            if added_run and run_mod is not None:
+                delattr(run_mod, "_FallbackFirstBasketModel")
 
 
 def _read_table(path: Path) -> pd.DataFrame:
@@ -59,7 +113,12 @@ def _elo_map(elo_df: pd.DataFrame) -> dict[str, float]:
     val_col = next((c for c in ("elo", "rating", "tipoff_elo", "elo_rating") if c in elo_df.columns), None)
     if key_col is None or val_col is None:
         return {}
-    return dict(zip(elo_df[key_col].astype(str).str.strip(), pd.to_numeric(elo_df[val_col], errors="coerce").fillna(1500.0)))
+    return dict(
+        zip(
+            elo_df[key_col].astype(str).str.strip(),
+            pd.to_numeric(elo_df[val_col], errors="coerce").fillna(1500.0),
+        )
+    )
 
 
 def _shares_by_team(shares_df: pd.DataFrame) -> dict[str, list[tuple[str, float]]]:
@@ -99,7 +158,7 @@ def main() -> None:
     elo_lookup = _elo_map(_read_table(args.elo)) if args.elo.exists() else {}
     team_shares = _shares_by_team(_read_table(args.shares)) if args.shares.exists() else {}
 
-    bundle = joblib.load(args.model_bundle) if args.model_bundle.exists() else None
+    bundle = _load_bundle_safe(args.model_bundle)
     model = bundle.get("model") if isinstance(bundle, dict) else None
     calibrator = bundle.get("calibrator") if isinstance(bundle, dict) else None
     feature_cols = bundle.get("feature_columns") if isinstance(bundle, dict) else None
@@ -131,7 +190,13 @@ def main() -> None:
         else:
             tip_scorer_prob = 0.65
 
-        home_fb_prob = float(np.clip(home_tip_prob * tip_scorer_prob + (1.0 - home_tip_prob) * (1.0 - tip_scorer_prob), 0.0, 1.0))
+        home_fb_prob = float(
+            np.clip(
+                home_tip_prob * tip_scorer_prob + (1.0 - home_tip_prob) * (1.0 - tip_scorer_prob),
+                0.0,
+                1.0,
+            )
+        )
         away_fb_prob = 1.0 - home_fb_prob
 
         home_players = team_shares.get(home_team, [])
