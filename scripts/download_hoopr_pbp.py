@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 import numpy as np
@@ -65,8 +66,15 @@ def normalize_team(abbrev: Any) -> str:
     return TEAM_ALIAS_MAP.get(raw, raw)
 
 
+def _strip_accents(text: str) -> str:
+    norm = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in norm if not unicodedata.combining(ch))
+
+
 def _norm_player_key(name: str) -> str:
-    return re.sub(r"[^a-z0-9]", "", name.lower())
+    cleaned = _strip_accents(name.lower())
+    cleaned = re.sub(r"\b(jr|sr|ii|iii|iv|v)\b\.?", "", cleaned)
+    return re.sub(r"[^a-z0-9]", "", cleaned)
 
 
 def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
@@ -159,6 +167,26 @@ def download_season_parquet(season: int, raw_dir: Path) -> Path:
     return out_file
 
 
+def _lookup_team(player_to_team: dict[str, str], name: str) -> str:
+    if not name:
+        return ""
+    key = _norm_player_key(name)
+    if key in player_to_team:
+        return player_to_team[key]
+    parts = _strip_accents(name.lower()).split()
+    if len(parts) >= 2:
+        last = re.sub(r"[^a-z0-9]", "", parts[-1])
+        first_init = re.sub(r"[^a-z0-9]", "", parts[0][:1])
+        matches = {
+            tm
+            for k, tm in player_to_team.items()
+            if k.endswith(last) and (not first_init or k.startswith(first_init))
+        }
+        if len(matches) == 1:
+            return next(iter(matches))
+    return ""
+
+
 def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.DataFrame, pd.DataFrame]:
     col_game = _pick_col(pbp, ["game_id", "id"])
     if col_game is None:
@@ -219,10 +247,34 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         )
         game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
 
-        # Mapa jugador -> equipo en el Q1 para resolver quién ganó el salto por "(Jugador gains possession)"
+        # Primera pasada: mapa jugador -> equipo en todo el Q1 para resolver posesiones y anotaciones
         player_to_team: dict[str, str] = {}
         home_seen_players: list[str] = []
         away_seen_players: list[str] = []
+
+        for idx, txt in enumerate(texts):
+            t_low = types[idx].lower()
+            tm = teams[idx]
+            a1 = ath1[idx] or _extract_player_from_text(txt)
+            is_jump_row = (
+                "jump ball" in t_low
+                or "jumpball" in t_low
+                or "opening tip" in t_low
+                or "jump ball" in txt.lower()
+                or ("vs." in txt.lower() and idx <= 5)
+            )
+            if not is_jump_row and a1 and tm:
+                player_to_team[_norm_player_key(a1)] = tm
+                if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
+                    home_seen_players.append(a1)
+                elif tm == away_team and a1 not in away_seen_players and len(away_seen_players) < 5:
+                    away_seen_players.append(a1)
+
+        if not home_team or not away_team:
+            distinct_teams = [t for t in dict.fromkeys(teams) if t]
+            if len(distinct_teams) >= 2:
+                home_team = home_team or distinct_teams[0]
+                away_team = away_team or distinct_teams[1]
 
         jump_p1 = ""
         jump_p2 = ""
@@ -263,13 +315,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
                 or ("vs." in low and idx <= 5)
             )
 
-            if not is_jump_row and a1 and tm:
-                player_to_team[_norm_player_key(a1)] = tm
-                if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
-                    home_seen_players.append(a1)
-                elif tm == away_team and a1 not in away_seen_players and len(away_seen_players) < 5:
-                    away_seen_players.append(a1)
-
             if is_jump_row and not seen_jump_event:
                 seen_jump_event = True
                 if len(debug_jump_samples) < 5:
@@ -293,33 +338,28 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
                 turnovers_before_fs += 1
 
             if not found_first_basket and is_shot_attempt:
+                resolved_team = tm or _lookup_team(player_to_team, a1)
                 if not seen_first_shot:
                     seen_first_shot = True
                     first_shooter_name = a1
-                    first_shooter_team = tm
+                    first_shooter_team = resolved_team
 
                 if is_sc:
                     found_first_basket = True
                     first_scorer_name = a1
-                    first_scorer_team = tm
+                    first_scorer_team = resolved_team
                     elapsed = _parse_clock_to_seconds_elapsed(clocks[idx])
                     seconds_to_fb = elapsed if elapsed is not None else np.nan
                     shot_type = _classify_shot_type(txt, True)
                     is_ft_fb = shot_type == "free_throw"
                     shot_x = xs[idx]
                     shot_y = ys[idx]
+                    break
                 else:
                     missed_before_fb += 1
 
-        if not home_team or not away_team:
-            distinct_teams = [t for t in dict.fromkeys(teams) if t]
-            if len(distinct_teams) >= 2:
-                home_team = home_team or distinct_teams[0]
-                away_team = away_team or distinct_teams[1]
-
-        # Resolver equipo ganador del salto por jugador que ganó la posesión
         if poss_player:
-            mapped_team = player_to_team.get(_norm_player_key(poss_player), "")
+            mapped_team = _lookup_team(player_to_team, poss_player)
             if mapped_team:
                 tip_winner_team = mapped_team
 
@@ -329,9 +369,8 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         if not first_poss_team and tip_winner_team:
             first_poss_team = tip_winner_team
 
-        # Determinar quién de los dos centros ganó el salto
-        p1_team = player_to_team.get(_norm_player_key(jump_p1), "") if jump_p1 else ""
-        p2_team = player_to_team.get(_norm_player_key(jump_p2), "") if jump_p2 else ""
+        p1_team = _lookup_team(player_to_team, jump_p1) if jump_p1 else ""
+        p2_team = _lookup_team(player_to_team, jump_p2) if jump_p2 else ""
 
         if tip_winner_team and p1_team == tip_winner_team and p2_team != tip_winner_team:
             tip_winner_player = jump_p1
@@ -399,7 +438,7 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Descarga masiva de PBP desde hoopR/SportsDataverse.")
-    parser.add_argument("--seasons", nargs="+", type=int, default=[2024, 2025, 2026])
+    parser.add_argument("--seasons", nargs="+", type=int, default=[2023, 2024, 2025, 2026])
     parser.add_argument("--raw-dir", type=Path, default=Path("datos/raw/hoopr"))
     parser.add_argument("--output", type=Path, default=Path("datos/first_basket_history.parquet"))
     parser.add_argument("--jumps-out", type=Path, default=Path("datos/processed/jumps.parquet"))
@@ -445,11 +484,15 @@ def main() -> None:
         for col in OUTPUT_COLUMNS
     }
     tip_scored_rate = round(float(history["tip_winner_scored_first"].mean()), 4) if len(history) else 0.0
+    tip_team_non_empty = round(float((history["tip_winner_team"].astype(str).str.strip() != "").mean()), 4) if len(history) else 0.0
+    scorer_team_non_empty = round(float((history["first_scorer_team"].astype(str).str.strip() != "").mean()), 4) if len(history) else 0.0
     report = {
         "seasons": args.seasons,
         "total_games": int(len(history)),
         "jumps_extracted": int(len(jumps)),
         "tip_winner_scored_first_rate": tip_scored_rate,
+        "tip_winner_team_non_empty_rate": tip_team_non_empty,
+        "first_scorer_team_non_empty_rate": scorer_team_non_empty,
         "coverage_ratio": coverage,
     }
     args.audit_out.parent.mkdir(parents=True, exist_ok=True)
@@ -458,4 +501,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()o
