@@ -58,6 +58,19 @@ def _load_model_factory():
     return _FallbackFirstBasketModel, _FallbackFirstBasketModel.__name__
 
 
+def _predict_calibrated(calibrator: ProbabilityCalibrator, probs: np.ndarray) -> np.ndarray:
+    for method_name in ("predict_proba", "predict", "transform", "calibrate"):
+        if hasattr(calibrator, method_name):
+            out = getattr(calibrator, method_name)(probs)
+            arr = np.asarray(out, dtype=float)
+            return arr[:, 1] if arr.ndim == 2 else arr
+    if callable(calibrator):
+        out = calibrator(probs)
+        arr = np.asarray(out, dtype=float)
+        return arr[:, 1] if arr.ndim == 2 else arr
+    raise AttributeError("ProbabilityCalibrator no expone un método de predicción compatible.")
+
+
 def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
     work = history_df.dropna(subset=["tip_winner_team", "first_scorer_team"]).copy()
     work["tip_winner_team"] = work["tip_winner_team"].astype(str).str.strip()
@@ -122,9 +135,7 @@ def main() -> None:
     has_two_classes = len(np.unique(y_val)) >= 2
     if has_two_classes:
         calibrator = ProbabilityCalibrator(method="platt").fit(raw_val, y_val)
-        cal_val = np.asarray(calibrator.predict_proba(raw_val), dtype=float)
-        if cal_val.ndim == 2:
-            cal_val = cal_val[:, 1]
+        cal_val = _predict_calibrated(calibrator, raw_val)
     else:
         calibrator = None
         cal_val = raw_val
