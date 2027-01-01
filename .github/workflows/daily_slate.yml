@@ -1,0 +1,118 @@
+name: Daily First Basket Slate
+
+on:
+  schedule:
+    # 17:00 UTC (~11:00 CST / 12:00 EST) antes de la jornada NBA
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+    inputs:
+      slate_path:
+        description: "Ruta opcional a un archivo de jornada (CSV o Parquet)"
+        required: false
+        default: ""
+
+jobs:
+  predict_slate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install pandas numpy scikit-learn pyarrow joblib requests
+
+      - name: Resolve model bundle & tables (fallback to CI sample if absent)
+        run: |
+          mkdir -p datos/tmp modelos/first_basket_v1
+          if [ ! -f modelos/first_basket_v1/model_bundle.joblib ] || [ ! -f datos/tipoff_elo_ratings.parquet ] || [ ! -f datos/player_first_basket_shares.parquet ]; then
+            PYTHONPATH=. python - << 'EOF'
+          from pathlib import Path
+          import pandas as pd
+
+          Path("datos/tmp").mkdir(parents=True, exist_ok=True)
+          rows = []
+          for gid in range(1, 31):
+              home, away = ("BOS", "LAL") if gid % 2 == 0 else ("DEN", "MIA")
+              tip_winner = home
+              scorer_team = away if gid % 3 == 0 else home
+              scorer = "J. Tatum" if scorer_team in ("BOS", "DEN") else "A. Davis"
+              rows.extend([
+                  {
+                      "game_id": f"401500{gid:03d}",
+                      "period": 1,
+                      "sequence_number": 1,
+                      "scoring_play": False,
+                      "team_abbreviation": tip_winner,
+                      "athlete_name": "",
+                      "text": "Jump ball A. Horford vs. A. Davis: tip to J. Tatum",
+                  },
+                  {
+                      "game_id": f"401500{gid:03d}",
+                      "period": 1,
+                      "sequence_number": 2,
+                      "scoring_play": True,
+                      "team_abbreviation": scorer_team,
+                      "athlete_name": scorer,
+                      "text": f"{scorer} makes 2-pt jump shot",
+                  },
+              ])
+          pd.DataFrame(rows).to_parquet("datos/tmp/hoopr_sample.parquet", index=False)
+          EOF
+
+            PYTHONPATH=. python -m scripts.backfill_first_basket --input datos/tmp/hoopr_sample.parquet --output datos/tmp/history.parquet
+            PYTHONPATH=. python -m scripts.extract_jump_balls --input datos/tmp/hoopr_sample.parquet --output datos/tmp/jumps.parquet
+            PYTHONPATH=. python -m scripts.build_tipoff_elo_table --input datos/tmp/jumps.parquet --games-out datos/tmp/elo_games.parquet --ratings-out datos/tmp/elo_ratings.parquet
+            PYTHONPATH=. python -m scripts.build_player_shares --input datos/tmp/history.parquet --output datos/tmp/shares.parquet
+            PYTHONPATH=. python -m scripts.train_first_basket --input datos/tmp/history.parquet --out-dir datos/tmp/model_v1
+          fi
+
+      - name: Run daily slate predictions
+        env:
+          SLATE_INPUT: ${{ inputs.slate_path }}
+        run: |
+          ELO_PATH="datos/tipoff_elo_ratings.parquet"
+          SHARES_PATH="datos/player_first_basket_shares.parquet"
+          BUNDLE_PATH="modelos/first_basket_v1/model_bundle.joblib"
+
+          [ -f "$ELO_PATH" ] || ELO_PATH="datos/tmp/elo_ratings.parquet"
+          [ -f "$SHARES_PATH" ] || SHARES_PATH="datos/tmp/shares.parquet"
+          [ -f "$BUNDLE_PATH" ] || BUNDLE_PATH="datos/tmp/model_v1/model_bundle.joblib"
+
+          SLATE_ARGS=""
+          if [ -n "$SLATE_INPUT" ]; then
+            SLATE_ARGS="--slate $SLATE_INPUT"
+          fi
+
+          PYTHONPATH=. python -m scripts.run_slate \
+            $SLATE_ARGS \
+            --elo "$ELO_PATH" \
+            --shares "$SHARES_PATH" \
+            --model-bundle "$BUNDLE_PATH" \
+            --output datos/tmp/slate_predictions.parquet
+
+          PYTHONPATH=. python - << 'EOF'
+          import pandas as pd
+          df = pd.read_parquet("datos/tmp/slate_predictions.parquet")
+          df.to_csv("datos/tmp/slate_predictions.csv", index=False)
+          print(df.to_string(index=False))
+          EOF
+
+      - name: Upload daily slate artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-first-basket-slate
+          retention-days: 14
+          path: |
+            datos/tmp/slate_predictions.parquet
+            datos/tmp/slate_predictions.csv
