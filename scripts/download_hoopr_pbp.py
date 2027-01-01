@@ -40,6 +40,7 @@ OUTPUT_COLUMNS = [
     "away_starters",
     "jump_ball_player_1",
     "jump_ball_player_2",
+    "tip_winner_player",
     "tip_winner_team",
     "first_poss_team",
     "first_shooter_name",
@@ -87,8 +88,9 @@ def _parse_clock_to_seconds_elapsed(val: Any) -> float | None:
 
 
 def _extract_jump_players(text: str) -> tuple[str | None, str | None]:
+    # Soporta formatos: "Jump ball A vs. B", "A vs. B: ...", "A jumps vs B"
     m = re.search(
-        r"Jump ball\s+([A-Z]\.\s*[A-Za-z'\-]+|[A-Za-z'\-]+\s+[A-Za-z'\-]+)\s+vs\.?\s+([A-Z]\.\s*[A-Za-z'\-]+|[A-Za-z'\-]+\s+[A-Za-z'\-]+)",
+        r"(?:Jump ball\s+)?([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})\s+(?:vs\.?|jumps\s+vs\.?)\s+([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})",
         text,
         flags=re.IGNORECASE,
     )
@@ -139,7 +141,7 @@ def download_season_parquet(season: int, raw_dir: Path) -> Path:
     return out_file
 
 
-def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFrame:
+def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.DataFrame, pd.DataFrame]:
     col_game = _pick_col(pbp, ["game_id", "id"])
     if col_game is None:
         raise ValueError("El parquet de hoopR no contiene game_id.")
@@ -147,8 +149,10 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
     col_period = _pick_col(pbp, ["period_number", "period", "qtr"])
     col_seq = _pick_col(pbp, ["sequence_number", "id", "play_id"])
     col_text = _pick_col(pbp, ["text", "description"])
+    col_type = _pick_col(pbp, ["type_text", "play_type", "event_type"])
     col_team = _pick_col(pbp, ["team_abbreviation", "team_abbrev", "team_tricode"])
-    col_athlete = _pick_col(pbp, ["athlete_name_1", "athlete_name", "player_name"])
+    col_athlete_1 = _pick_col(pbp, ["athlete_name_1", "athlete_name", "player_name"])
+    col_athlete_2 = _pick_col(pbp, ["athlete_name_2"])
     col_scoring = _pick_col(pbp, ["scoring_play", "is_scoring"])
     col_clock = _pick_col(pbp, ["clock_display_value", "clock"])
     col_home = _pick_col(pbp, ["home_team_abbrev", "home_abbreviation", "home_team"])
@@ -160,7 +164,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
 
     work = pbp.copy()
     if col_season_type is not None:
-        # 2 = Regular Season, 3 = Playoffs (excluye pretemporada/All-Star si aplica)
         st = pd.to_numeric(work[col_season_type], errors="coerce")
         if st.notna().any():
             work = work[st.isin([2, 3])].copy()
@@ -174,10 +177,14 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
         work = work.sort_values(["_game_id", "_seq"])
 
     records: list[dict[str, Any]] = []
+    jump_records: list[dict[str, Any]] = []
+
     for gid, grp in work.groupby("_game_id", sort=False):
         texts = grp[col_text].fillna("").astype(str).tolist() if col_text else [""] * len(grp)
+        types = grp[col_type].fillna("").astype(str).tolist() if col_type else [""] * len(grp)
         teams = [normalize_team(v) for v in grp[col_team].tolist()] if col_team else [""] * len(grp)
-        athletes = grp[col_athlete].fillna("").astype(str).str.strip().tolist() if col_athlete else [""] * len(grp)
+        ath1 = grp[col_athlete_1].fillna("").astype(str).str.strip().tolist() if col_athlete_1 else [""] * len(grp)
+        ath2 = grp[col_athlete_2].fillna("").astype(str).str.strip().tolist() if col_athlete_2 else [""] * len(grp)
         scoring = grp[col_scoring].fillna(False).astype(bool).tolist() if col_scoring else [False] * len(grp)
         clocks = grp[col_clock].tolist() if col_clock else [None] * len(grp)
         xs = pd.to_numeric(grp[col_coord_x], errors="coerce").tolist() if col_coord_x else [np.nan] * len(grp)
@@ -195,12 +202,13 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
         )
         game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
 
-        # Primeros jugadores activos por equipo en el Q1 como proxy de quinteto titular cuando el PBP no trae columna starters
         home_seen_players: list[str] = []
         away_seen_players: list[str] = []
 
-        jump_p1 = jump_p2 = None
+        jump_p1 = ""
+        jump_p2 = ""
         tip_winner_team = ""
+        tip_winner_player = ""
         first_poss_team = ""
         first_shooter_name = ""
         first_shooter_team = ""
@@ -214,30 +222,49 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
         shot_y = np.nan
         is_ft_fb = False
 
+        seen_jump_event = False
         seen_first_shot = False
         found_first_basket = False
 
         for idx, txt in enumerate(texts):
             low = txt.lower()
+            t_low = types[idx].lower()
             tm = teams[idx]
-            ath = athletes[idx] or _extract_player_from_text(txt)
+            a1 = ath1[idx] or _extract_player_from_text(txt)
+            a2 = ath2[idx]
             is_sc = scoring[idx]
 
-            if ath and tm:
-                if tm == home_team and ath not in home_seen_players and len(home_seen_players) < 5:
-                    home_seen_players.append(ath)
-                elif tm == away_team and ath not in away_seen_players and len(away_seen_players) < 5:
-                    away_seen_players.append(ath)
+            is_jump_row = (
+                "jump ball" in t_low
+                or "jumpball" in t_low
+                or "jump ball" in low
+                or ("vs." in low and idx <= 3)
+                or ("gains possession" in low and idx <= 3)
+                or ("tips to" in low and idx <= 3)
+            )
 
-            if not tip_winner_team and ("jump ball" in low or "tip" in low):
-                p1, p2 = _extract_jump_players(txt)
-                jump_p1 = jump_p1 or p1
-                jump_p2 = jump_p2 or p2
+            if is_jump_row and not seen_jump_event:
+                seen_jump_event = True
+                p1_txt, p2_txt = _extract_jump_players(txt)
+                jump_p1 = a1 or p1_txt or ""
+                jump_p2 = a2 or p2_txt or ""
                 if tm:
                     tip_winner_team = tm
 
-            if not first_poss_team and tm and ("jump ball" not in low):
+            # Si la fila del salto no traía team_abbreviation, el primer equipo que actúa tras el salto ganó la posesión
+            if seen_jump_event and not is_jump_row and not first_poss_team and tm:
                 first_poss_team = tm
+                if not tip_winner_team:
+                    tip_winner_team = tm
+
+            if not seen_jump_event and not first_poss_team and tm and not is_jump_row:
+                first_poss_team = tm
+
+            if a1 and tm and not is_jump_row:
+                if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
+                    home_seen_players.append(a1)
+                elif tm == away_team and a1 not in away_seen_players and len(away_seen_players) < 5:
+                    away_seen_players.append(a1)
 
             is_turnover = "turnover" in low or "bad pass" in low or "lost ball" in low
             is_shot_attempt = is_sc or any(
@@ -250,12 +277,12 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
             if not found_first_basket and is_shot_attempt:
                 if not seen_first_shot:
                     seen_first_shot = True
-                    first_shooter_name = ath
+                    first_shooter_name = a1
                     first_shooter_team = tm
 
                 if is_sc:
                     found_first_basket = True
-                    first_scorer_name = ath
+                    first_scorer_name = a1
                     first_scorer_team = tm
                     elapsed = _parse_clock_to_seconds_elapsed(clocks[idx])
                     seconds_to_fb = elapsed if elapsed is not None else np.nan
@@ -275,6 +302,12 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
                 home_team = home_team or distinct_teams[0]
                 away_team = away_team or distinct_teams[1]
 
+        if not tip_winner_team and first_poss_team:
+            tip_winner_team = first_poss_team
+
+        if tip_winner_team and jump_p1 and jump_p2:
+            tip_winner_player = jump_p1 if tip_winner_team == home_team else jump_p2
+
         is_home_scorer = (first_scorer_team == home_team) if (first_scorer_team and home_team) else False
         opponent_team = away_team if is_home_scorer else home_team
         tip_winner_scored = bool(tip_winner_team and first_scorer_team and tip_winner_team == first_scorer_team)
@@ -289,8 +322,9 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
             "is_home": is_home_scorer,
             "home_starters": "|".join(home_seen_players),
             "away_starters": "|".join(away_seen_players),
-            "jump_ball_player_1": jump_p1 or "",
-            "jump_ball_player_2": jump_p2 or "",
+            "jump_ball_player_1": jump_p1,
+            "jump_ball_player_2": jump_p2,
+            "tip_winner_player": tip_winner_player,
             "tip_winner_team": tip_winner_team,
             "first_poss_team": first_poss_team,
             "first_shooter_name": first_shooter_name,
@@ -307,7 +341,19 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> pd.DataFram
             "is_free_throw_first_basket": is_ft_fb,
         })
 
-    return pd.DataFrame(records, columns=OUTPUT_COLUMNS)
+        if jump_p1 and jump_p2 and tip_winner_team:
+            loser_player = jump_p2 if tip_winner_player == jump_p1 else jump_p1
+            loser_team = away_team if tip_winner_team == home_team else home_team
+            jump_records.append({
+                "game_id": gid,
+                "game_date": game_date,
+                "winner_player": tip_winner_player or jump_p1,
+                "loser_player": loser_player,
+                "winner_team": tip_winner_team,
+                "loser_team": loser_team,
+            })
+
+    return pd.DataFrame(records, columns=OUTPUT_COLUMNS), pd.DataFrame(jump_records)
 
 
 def main() -> None:
@@ -315,21 +361,32 @@ def main() -> None:
     parser.add_argument("--seasons", nargs="+", type=int, default=[2024, 2025, 2026])
     parser.add_argument("--raw-dir", type=Path, default=Path("datos/raw/hoopr"))
     parser.add_argument("--output", type=Path, default=Path("datos/first_basket_history.parquet"))
+    parser.add_argument("--jumps-out", type=Path, default=Path("datos/processed/jumps.parquet"))
     parser.add_argument("--audit-out", type=Path, default=Path("datos/hoopr_coverage_audit.json"))
     args = parser.parse_args()
 
     all_seasons: list[pd.DataFrame] = []
+    all_jumps: list[pd.DataFrame] = []
     for season in args.seasons:
         pq_path = download_season_parquet(season, args.raw_dir)
         pbp_df = pd.read_parquet(pq_path)
-        season_df = extract_first_basket_features(pbp_df, season)
+        season_df, jumps_df = extract_first_basket_features(pbp_df, season)
         all_seasons.append(season_df)
+        if not jumps_df.empty:
+            all_jumps.append(jumps_df)
 
     history = pd.concat(all_seasons, ignore_index=True) if all_seasons else pd.DataFrame(columns=OUTPUT_COLUMNS)
     history = history.drop_duplicates(subset=["game_id"], keep="last").reset_index(drop=True)
 
+    jumps = pd.concat(all_jumps, ignore_index=True) if all_jumps else pd.DataFrame()
+    if not jumps.empty:
+        jumps = jumps.drop_duplicates(subset=["game_id"], keep="last").reset_index(drop=True)
+
     args.output.parent.mkdir(parents=True, exist_ok=True)
     history.to_parquet(args.output, index=False)
+
+    args.jumps_out.parent.mkdir(parents=True, exist_ok=True)
+    jumps.to_parquet(args.jumps_out, index=False)
 
     total = max(len(history), 1)
     coverage = {
@@ -346,9 +403,12 @@ def main() -> None:
         )
         for col in OUTPUT_COLUMNS
     }
+    tip_scored_rate = round(float(history["tip_winner_scored_first"].mean()), 4) if len(history) else 0.0
     report = {
         "seasons": args.seasons,
         "total_games": int(len(history)),
+        "jumps_extracted": int(len(jumps)),
+        "tip_winner_scored_first_rate": tip_scored_rate,
         "coverage_ratio": coverage,
     }
     args.audit_out.parent.mkdir(parents=True, exist_ok=True)
