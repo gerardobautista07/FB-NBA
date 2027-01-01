@@ -39,17 +39,21 @@ jobs:
 
           Path("datos/tmp").mkdir(parents=True, exist_ok=True)
           rows = []
-          for gid in range(1, 21):
+          for gid in range(1, 31):
               home, away = ("BOS", "LAL") if gid % 2 == 0 else ("DEN", "MIA")
-              winner_team = home if gid % 3 != 0 else away
-              scorer = "J. Tatum" if winner_team == "BOS" else "A. Davis"
+              tip_winner = home if gid % 3 != 0 else away
+              # En ~30% de los juegos anota el equipo que NO ganó el salto (clase 0)
+              scorer_team = away if (gid % 3 == 0 and tip_winner == home) else (
+                  home if (gid % 4 == 0 and tip_winner == away) else tip_winner
+              )
+              scorer = "J. Tatum" if scorer_team in ("BOS", "DEN") else "A. Davis"
               rows.extend([
                   {
                       "game_id": f"401500{gid:03d}",
                       "period": 1,
                       "sequence_number": 1,
                       "scoring_play": False,
-                      "team_abbreviation": winner_team,
+                      "team_abbreviation": tip_winner,
                       "athlete_name": "",
                       "text": "Jump ball A. Horford vs. A. Davis: tip to J. Tatum",
                   },
@@ -58,7 +62,7 @@ jobs:
                       "period": 1,
                       "sequence_number": 2,
                       "scoring_play": True,
-                      "team_abbreviation": winner_team,
+                      "team_abbreviation": scorer_team,
                       "athlete_name": scorer,
                       "text": f"{scorer} makes 2-pt jump shot",
                   },
