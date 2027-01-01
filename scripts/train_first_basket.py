@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import inspect
 import json
 from pathlib import Path
 import pkgutil
@@ -16,12 +17,18 @@ from models.calibration import ProbabilityCalibrator
 def _load_model_class():
     for _, mod_name, _ in pkgutil.iter_modules(models.__path__):
         mod = importlib.import_module(f"models.{mod_name}")
-        if hasattr(mod, "FirstBasketModel"):
-            return getattr(mod, "FirstBasketModel")
-    raise ImportError("No se encontró FirstBasketModel dentro del paquete models/")
+        for _, obj in inspect.getmembers(mod, inspect.isclass):
+            if (
+                obj.__module__ == mod.__name__
+                and obj is not ProbabilityCalibrator
+                and hasattr(obj, "fit")
+                and hasattr(obj, "predict_proba")
+            ):
+                return obj
+    raise ImportError("No se encontró ninguna clase de modelo con fit/predict_proba en models/")
 
 
-FirstBasketModel = _load_model_class()
+ModelClass = _load_model_class()
 
 
 def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
@@ -79,7 +86,7 @@ def main() -> None:
     X_train, y_train = X.iloc[:split_idx], y[:split_idx]
     X_val, y_val = X.iloc[split_idx:], y[split_idx:]
 
-    model = FirstBasketModel().fit(X_train, y_train)
+    model = ModelClass().fit(X_train, y_train)
     raw_val = model.predict_proba(X_val)
 
     has_two_classes = len(np.unique(y_val)) >= 2
@@ -91,6 +98,7 @@ def main() -> None:
         cal_val = raw_val
 
     metrics = {
+        "model_class": ModelClass.__name__,
         "backend": getattr(model, "backend_", "unknown"),
         "rows_total": int(len(X)),
         "val_rows": int(len(X_val)),
