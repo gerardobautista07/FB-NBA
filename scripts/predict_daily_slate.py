@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import os
 from pathlib import Path
@@ -94,17 +95,60 @@ def _tip_prob_from_elo(home_elo: float, away_elo: float, home_court_bonus: float
     return float(np.clip(1.0 / (1.0 + 10.0 ** diff), 0.05, 0.95))
 
 
+def _extract_games_from_payload(payload: Any) -> list[dict[str, Any]]:
+    if isinstance(payload, list):
+        return [x for x in payload if isinstance(x, dict)]
+    if isinstance(payload, dict):
+        for key in ("games", "events", "slate"):
+            val = payload.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
 def _load_games_from_slate(slate_path: Path) -> list[dict[str, Any]]:
     if not slate_path.exists():
         return []
-    payload = json.loads(slate_path.read_text(encoding="utf-8"))
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        for key in ("games", "events", "slate"):
-            if isinstance(payload.get(key), list):
-                return payload[key]
-    return []
+
+    raw_bytes = slate_path.read_bytes()
+    if not raw_bytes:
+        return []
+
+    # Parquet magic bytes: PAR1
+    if raw_bytes.startswith(b"PAR1"):
+        df = pd.read_parquet(slate_path)
+        return df.to_dict(orient="records")
+
+    # Gzip magic bytes: 1f 8b
+    if raw_bytes.startswith(b"\x1f\x8b"):
+        try:
+            raw_bytes = gzip.decompress(raw_bytes)
+        except Exception as exc:
+            print(f"Aviso: no se pudo descomprimir gzip en {slate_path}: {exc}")
+            return []
+
+    text: str | None = None
+    for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            text = raw_bytes.decode(enc)
+            break
+        except UnicodeDecodeError:
+            continue
+
+    if text is None:
+        print(f"Aviso: bytes no decodificables en {slate_path}: {raw_bytes[:32]!r}")
+        return []
+
+    text = text.strip()
+    if not text:
+        return []
+
+    try:
+        payload = json.loads(text)
+        return _extract_games_from_payload(payload)
+    except json.JSONDecodeError as exc:
+        print(f"Aviso: JSON inválido en {slate_path} ({exc}). Snippet: {text[:120]!r}")
+        return []
 
 
 def _extract_tip_scored_rate(model_bundle: Any) -> float:
