@@ -1,14 +1,27 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 from pathlib import Path
+import pkgutil
 import joblib
 import numpy as np
 import pandas as pd
 
+import models
 from models.calibration import ProbabilityCalibrator
-from models.first_basket_model import FirstBasketModel
+
+
+def _load_model_class():
+    for _, mod_name, _ in pkgutil.iter_modules(models.__path__):
+        mod = importlib.import_module(f"models.{mod_name}")
+        if hasattr(mod, "FirstBasketModel"):
+            return getattr(mod, "FirstBasketModel")
+    raise ImportError("No se encontró FirstBasketModel dentro del paquete models/")
+
+
+FirstBasketModel = _load_model_class()
 
 
 def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
@@ -18,7 +31,6 @@ def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.nda
 
     y = (work["tip_winner_team"] == work["first_scorer_team"]).astype(int).to_numpy()
 
-    # Features base consistentes con inferencia en run_slate
     X = pd.DataFrame({
         "is_home_tip_winner": work.get("is_home_tip_winner", pd.Series(0.5, index=work.index)).astype(float),
         "tip_win_prob": work.get("tip_win_prob", pd.Series(0.55, index=work.index)).astype(float),
