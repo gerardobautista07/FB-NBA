@@ -18,15 +18,110 @@ HOOPR_PBP_RELEASE_URL = (
 
 TEAM_ALIAS_MAP = {
     "SA": "SAS",
+    "SAN ANTONIO": "SAS",
+    "SPURS": "SAS",
     "NO": "NOP",
+    "NEW ORLEANS": "NOP",
+    "PELICANS": "NOP",
     "NY": "NYK",
+    "NEW YORK": "NYK",
+    "KNICKS": "NYK",
     "GS": "GSW",
+    "GOLDEN STATE": "GSW",
+    "WARRIORS": "GSW",
     "UTAH": "UTA",
+    "JAZZ": "UTA",
     "WSH": "WAS",
+    "WASHINGTON": "WAS",
+    "WIZARDS": "WAS",
     "PHO": "PHX",
+    "PHOENIX": "PHX",
+    "SUNS": "PHX",
     "BKN": "BKN",
     "BRK": "BKN",
+    "BROOKLYN": "BKN",
+    "NETS": "BKN",
     "CHO": "CHA",
+    "CHARLOTTE": "CHA",
+    "HORNETS": "CHA",
+    "ATLANTA": "ATL",
+    "HAWKS": "ATL",
+    "BOSTON": "BOS",
+    "CELTICS": "BOS",
+    "CHICAGO": "CHI",
+    "BULLS": "CHI",
+    "CLEVELAND": "CLE",
+    "CAVALIERS": "CLE",
+    "DALLAS": "DAL",
+    "MAVERICKS": "DAL",
+    "DENVER": "DEN",
+    "NUGGETS": "DEN",
+    "DETROIT": "DET",
+    "PISTONS": "DET",
+    "HOUSTON": "HOU",
+    "ROCKETS": "HOU",
+    "INDIANA": "IND",
+    "PACERS": "IND",
+    "LA CLIPPERS": "LAC",
+    "CLIPPERS": "LAC",
+    "LOS ANGELES CLIPPERS": "LAC",
+    "LA LAKERS": "LAL",
+    "LAKERS": "LAL",
+    "LOS ANGELES LAKERS": "LAL",
+    "MEMPHIS": "MEM",
+    "GRIZZLIES": "MEM",
+    "MIAMI": "MIA",
+    "HEAT": "MIA",
+    "MILWAUKEE": "MIL",
+    "BUCKS": "MIL",
+    "MINNESOTA": "MIN",
+    "TIMBERWOLVES": "MIN",
+    "OKLAHOMA CITY": "OKC",
+    "THUNDER": "OKC",
+    "ORLANDO": "ORL",
+    "MAGIC": "ORL",
+    "PHILADELPHIA": "PHI",
+    "76ERS": "PHI",
+    "PORTLAND": "POR",
+    "TRAIL BLAZERS": "POR",
+    "SACRAMENTO": "SAC",
+    "KINGS": "SAC",
+    "TORONTO": "TOR",
+    "RAPTORS": "TOR",
+}
+
+# IDs estándar de ESPN NBA
+ESPN_TEAM_ID_MAP = {
+    "1": "ATL",
+    "2": "BOS",
+    "3": "NOP",
+    "4": "CHI",
+    "5": "CLE",
+    "6": "DAL",
+    "7": "DEN",
+    "8": "DET",
+    "9": "GSW",
+    "10": "HOU",
+    "11": "IND",
+    "12": "LAC",
+    "13": "LAL",
+    "14": "MIA",
+    "15": "MIL",
+    "16": "MIN",
+    "17": "BKN",
+    "18": "NYK",
+    "19": "ORL",
+    "20": "PHI",
+    "21": "PHX",
+    "22": "POR",
+    "23": "SAC",
+    "24": "SAS",
+    "25": "OKC",
+    "26": "UTA",
+    "27": "WAS",
+    "28": "TOR",
+    "29": "MEM",
+    "30": "CHA",
 }
 
 OUTPUT_COLUMNS = [
@@ -59,10 +154,24 @@ OUTPUT_COLUMNS = [
 ]
 
 
+def _clean_id_str(val: Any) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return ""
+    s = str(val).strip()
+    if s.endswith(".0"):
+        s = s[:-2]
+    return s
+
+
 def normalize_team(abbrev: Any) -> str:
     if abbrev is None or (isinstance(abbrev, float) and np.isnan(abbrev)):
         return ""
     raw = str(abbrev).strip().upper()
+    if not raw or raw in ("NAN", "NONE", "NULL"):
+        return ""
+    cleaned_num = _clean_id_str(raw)
+    if cleaned_num in ESPN_TEAM_ID_MAP:
+        return ESPN_TEAM_ID_MAP[cleaned_num]
     return TEAM_ALIAS_MAP.get(raw, raw)
 
 
@@ -105,7 +214,7 @@ def _extract_jump_details(text: str) -> tuple[str, str, str]:
     poss_player = ""
 
     m_vs = re.search(
-        r"(?:Jump ball\s+)?(.+?)\s+vs\.?\s+(.+?)(?:\s*\(|$|:)",
+        r"(?:Jump\s*ball:?\s+)?(.+?)\s+vs\.?\s+(.+?)(?:\s*\(|$|:)",
         text.strip(),
         flags=re.IGNORECASE,
     )
@@ -169,6 +278,11 @@ def download_season_parquet(season: int, raw_dir: Path) -> Path:
 def _lookup_team(player_to_team: dict[str, str], name: str) -> str:
     if not name:
         return ""
+    # Si el texto trae nombre de ciudad/equipo (ej. "Sacramento gains possession")
+    as_team = normalize_team(name)
+    if len(as_team) == 3 and as_team in ESPN_TEAM_ID_MAP.values():
+        return as_team
+
     key = _norm_player_key(name)
     if key in player_to_team:
         return player_to_team[key]
@@ -186,7 +300,14 @@ def _lookup_team(player_to_team: dict[str, str], name: str) -> str:
     return ""
 
 
-def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+def extract_first_basket_features(
+    pbp: pd.DataFrame,
+    season: int,
+    log_schema: bool = False,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    if log_schema:
+        print(f"Columnas hoopR ({season}): {list(pbp.columns)}")
+
     col_game = _pick_col(pbp, ["game_id", "id"])
     if col_game is None:
         raise ValueError("El parquet de hoopR no contiene game_id.")
@@ -195,12 +316,24 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
     col_seq = _pick_col(pbp, ["sequence_number", "id", "play_id"])
     col_text = _pick_col(pbp, ["text", "description"])
     col_type = _pick_col(pbp, ["type_text", "play_type", "event_type"])
-    col_team = _pick_col(pbp, ["team_abbreviation", "team_abbrev", "team_tricode"])
+    col_team = _pick_col(
+        pbp,
+        ["team_abbreviation", "team_abbrev", "team_tricode", "team_id", "possession_team_id"],
+    )
+    col_team_id = _pick_col(pbp, ["team_id"])
     col_athlete_1 = _pick_col(pbp, ["athlete_name_1", "athlete_name", "player_name"])
     col_scoring = _pick_col(pbp, ["scoring_play", "is_scoring"])
     col_clock = _pick_col(pbp, ["clock_display_value", "clock"])
-    col_home = _pick_col(pbp, ["home_team_abbrev", "home_abbreviation", "home_team"])
-    col_away = _pick_col(pbp, ["away_team_abbrev", "away_abbreviation", "away_team"])
+    col_home = _pick_col(
+        pbp,
+        ["home_team_abbrev", "home_abbreviation", "home_team", "home_team_name", "home_team_id"],
+    )
+    col_away = _pick_col(
+        pbp,
+        ["away_team_abbrev", "away_abbreviation", "away_team", "away_team_name", "away_team_id"],
+    )
+    col_home_id = _pick_col(pbp, ["home_team_id"])
+    col_away_id = _pick_col(pbp, ["away_team_id"])
     col_date = _pick_col(pbp, ["game_date", "date"])
     col_coord_x = _pick_col(pbp, ["coordinate_x", "coordinate_x_raw", "x"])
     col_coord_y = _pick_col(pbp, ["coordinate_y", "coordinate_y_raw", "y"])
@@ -222,12 +355,10 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
 
     records: list[dict[str, Any]] = []
     jump_records: list[dict[str, Any]] = []
-    debug_jump_samples: list[str] = []
 
     for gid, grp in work.groupby("_game_id", sort=False):
         texts = grp[col_text].fillna("").astype(str).tolist() if col_text else [""] * len(grp)
         types = grp[col_type].fillna("").astype(str).tolist() if col_type else [""] * len(grp)
-        teams = [normalize_team(v) for v in grp[col_team].tolist()] if col_team else [""] * len(grp)
         ath1 = grp[col_athlete_1].fillna("").astype(str).str.strip().tolist() if col_athlete_1 else [""] * len(grp)
         scoring = grp[col_scoring].fillna(False).astype(bool).tolist() if col_scoring else [False] * len(grp)
         clocks = grp[col_clock].tolist() if col_clock else [None] * len(grp)
@@ -245,6 +376,24 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
             else ""
         )
         game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
+
+        # Mapa local de team_id -> abreviatura NBA para el partido
+        id_to_team = dict(ESPN_TEAM_ID_MAP)
+        if col_home_id and grp[col_home_id].notna().any() and home_team:
+            id_to_team[_clean_id_str(grp[col_home_id].dropna().iloc[0])] = home_team
+        if col_away_id and grp[col_away_id].notna().any() and away_team:
+            id_to_team[_clean_id_str(grp[col_away_id].dropna().iloc[0])] = away_team
+
+        raw_teams = grp[col_team].tolist() if col_team else [""] * len(grp)
+        raw_team_ids = grp[col_team_id].tolist() if col_team_id else [""] * len(grp)
+        teams: list[str] = []
+        for idx_t in range(len(grp)):
+            tid_clean = _clean_id_str(raw_team_ids[idx_t]) if col_team_id else ""
+            if tid_clean and tid_clean in id_to_team:
+                teams.append(id_to_team[tid_clean])
+            else:
+                val_t = _clean_id_str(raw_teams[idx_t])
+                teams.append(id_to_team.get(val_t, normalize_team(val_t)))
 
         player_to_team: dict[str, str] = {}
         home_seen_players: list[str] = []
@@ -315,8 +464,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
 
             if is_jump_row and not seen_jump_event:
                 seen_jump_event = True
-                if len(debug_jump_samples) < 5:
-                    debug_jump_samples.append(f"type={types[idx]!r} | team={tm!r} | text={txt!r}")
                 p1_txt, p2_txt, poss_txt = _extract_jump_details(txt)
                 jump_p1 = p1_txt or a1
                 jump_p2 = p2_txt
@@ -426,17 +573,12 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
                 "loser_team": loser_team,
             })
 
-    if debug_jump_samples:
-        print("Muestras de filas de salto detectadas:")
-        for sample in debug_jump_samples:
-            print("  ", sample)
-
     return pd.DataFrame(records, columns=OUTPUT_COLUMNS), pd.DataFrame(jump_records)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Descarga masiva de PBP desde hoopR/SportsDataverse.")
-    parser.add_argument("--seasons", nargs="+", type=int, default=[2023, 2024, 2025, 2026])
+    parser.add_argument("--seasons", nargs="+", type=int, default=[2024, 2025, 2026])
     parser.add_argument("--raw-dir", type=Path, default=Path("datos/raw/hoopr"))
     parser.add_argument("--output", type=Path, default=Path("datos/first_basket_history.parquet"))
     parser.add_argument("--jumps-out", type=Path, default=Path("datos/processed/jumps.parquet"))
@@ -445,10 +587,10 @@ def main() -> None:
 
     all_seasons: list[pd.DataFrame] = []
     all_jumps: list[pd.DataFrame] = []
-    for season in args.seasons:
+    for idx_s, season in enumerate(args.seasons):
         pq_path = download_season_parquet(season, args.raw_dir)
         pbp_df = pd.read_parquet(pq_path)
-        season_df, jumps_df = extract_first_basket_features(pbp_df, season)
+        season_df, jumps_df = extract_first_basket_features(pbp_df, season, log_schema=(idx_s == 0))
         all_seasons.append(season_df)
         if not jumps_df.empty:
             all_jumps.append(jumps_df)
