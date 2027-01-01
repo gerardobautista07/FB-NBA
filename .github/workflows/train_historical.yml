@@ -42,24 +42,19 @@ jobs:
             --seasons $SEASONS \
             --raw-dir datos/raw/hoopr \
             --output datos/processed/first_basket_history.parquet \
+            --jumps-out datos/processed/jumps.parquet \
             --audit-out datos/processed/hoopr_coverage_audit.json
 
       - name: Build Elo & player shares tables
         run: |
-          PYTHONPATH=. python -m scripts.extract_jump_balls \
-            --input datos/raw/hoopr \
-            --output datos/processed/jumps.parquet || true
-
-          if [ -f datos/processed/jumps.parquet ]; then
-            PYTHONPATH=. python -m scripts.build_tipoff_elo_table \
-              --input datos/processed/jumps.parquet \
-              --games-out datos/processed/elo_games.parquet \
-              --ratings-out datos/processed/tipoff_elo_ratings.parquet || true
-          fi
+          PYTHONPATH=. python -m scripts.build_tipoff_elo_table \
+            --input datos/processed/jumps.parquet \
+            --games-out datos/processed/elo_games.parquet \
+            --ratings-out datos/processed/tipoff_elo_ratings.parquet
 
           PYTHONPATH=. python -m scripts.build_player_shares \
             --input datos/processed/first_basket_history.parquet \
-            --output datos/processed/player_first_basket_shares.parquet || true
+            --output datos/processed/player_first_basket_shares.parquet
 
       - name: Train & calibrate First Basket model
         env:
@@ -79,6 +74,7 @@ jobs:
           path: |
             datos/processed/hoopr_coverage_audit.json
             datos/processed/first_basket_history.parquet
+            datos/processed/jumps.parquet
             datos/processed/tipoff_elo_ratings.parquet
             datos/processed/player_first_basket_shares.parquet
             modelos/first_basket_v1/metrics.json
