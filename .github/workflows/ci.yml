@@ -74,3 +74,16 @@ jobs:
           PYTHONPATH=. python -m scripts.build_tipoff_elo_table --input datos/tmp/jumps.parquet --games-out datos/tmp/elo_games.parquet --ratings-out datos/tmp/elo_ratings.parquet
           PYTHONPATH=. python -m scripts.build_player_shares --input datos/tmp/history.parquet --output datos/tmp/shares.parquet
           PYTHONPATH=. python -m scripts.train_first_basket --input datos/tmp/history.parquet --out-dir datos/tmp/model_v1
+
+      - name: Upload CI artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-basket-ci-artifacts
+          retention-days: 7
+          path: |
+            datos/tmp/audit.json
+            datos/tmp/elo_ratings.parquet
+            datos/tmp/elo_games.parquet
+            datos/tmp/shares.parquet
+            datos/tmp/model_v1/metrics.json
