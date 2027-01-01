@@ -9,26 +9,53 @@ import pkgutil
 import joblib
 import numpy as np
 import pandas as pd
+from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
 
 import models
 from models.calibration import ProbabilityCalibrator
 
 
-def _load_model_class():
-    for _, mod_name, _ in pkgutil.iter_modules(models.__path__):
-        mod = importlib.import_module(f"models.{mod_name}")
-        for _, obj in inspect.getmembers(mod, inspect.isclass):
-            if (
-                obj.__module__ == mod.__name__
-                and obj is not ProbabilityCalibrator
-                and hasattr(obj, "fit")
-                and hasattr(obj, "predict_proba")
-            ):
-                return obj
-    raise ImportError("No se encontró ninguna clase de modelo con fit/predict_proba en models/")
+class _FallbackFirstBasketModel:
+    """Respaldo si el paquete models/ no expone una clase compatible con fit/predict_proba."""
+
+    def __init__(self) -> None:
+        self.backend_ = "sklearn_logreg_fallback"
+        self.estimator = make_pipeline(StandardScaler(), LogisticRegression(max_iter=1000))
+        self._single_class: int | None = None
+
+    def fit(self, X: pd.DataFrame, y: np.ndarray) -> "_FallbackFirstBasketModel":
+        classes = np.unique(y)
+        if len(classes) < 2:
+            self._single_class = int(classes[0])
+        else:
+            self._single_class = None
+            self.estimator.fit(X, y)
+        return self
+
+    def predict_proba(self, X: pd.DataFrame) -> np.ndarray:
+        if self._single_class is not None:
+            val = 0.99 if self._single_class == 1 else 0.01
+            return np.full(len(X), val, dtype=float)
+        return self.estimator.predict_proba(X)[:, 1]
 
 
-ModelClass = _load_model_class()
+def _load_model_factory():
+    if hasattr(models, "__path__"):
+        for _, mod_name, _ in pkgutil.iter_modules(models.__path__):
+            if mod_name == "calibration":
+                continue
+            mod = importlib.import_module(f"models.{mod_name}")
+            for _, obj in inspect.getmembers(mod, inspect.isclass):
+                if (
+                    obj.__module__ == mod.__name__
+                    and obj is not ProbabilityCalibrator
+                    and hasattr(obj, "fit")
+                    and hasattr(obj, "predict_proba")
+                ):
+                    return obj, obj.__name__
+    return _FallbackFirstBasketModel, _FallbackFirstBasketModel.__name__
 
 
 def build_training_frame(history_df: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
@@ -86,19 +113,24 @@ def main() -> None:
     X_train, y_train = X.iloc[:split_idx], y[:split_idx]
     X_val, y_val = X.iloc[split_idx:], y[split_idx:]
 
-    model = ModelClass().fit(X_train, y_train)
-    raw_val = model.predict_proba(X_val)
+    model_cls, model_class_name = _load_model_factory()
+    model = model_cls().fit(X_train, y_train)
+    raw_val = np.asarray(model.predict_proba(X_val), dtype=float)
+    if raw_val.ndim == 2:
+        raw_val = raw_val[:, 1]
 
     has_two_classes = len(np.unique(y_val)) >= 2
     if has_two_classes:
         calibrator = ProbabilityCalibrator(method="platt").fit(raw_val, y_val)
-        cal_val = calibrator.predict_proba(raw_val)
+        cal_val = np.asarray(calibrator.predict_proba(raw_val), dtype=float)
+        if cal_val.ndim == 2:
+            cal_val = cal_val[:, 1]
     else:
         calibrator = None
         cal_val = raw_val
 
     metrics = {
-        "model_class": ModelClass.__name__,
+        "model_class": model_class_name,
         "backend": getattr(model, "backend_", "unknown"),
         "rows_total": int(len(X)),
         "val_rows": int(len(X_val)),
