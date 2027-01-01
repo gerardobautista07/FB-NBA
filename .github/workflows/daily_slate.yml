@@ -71,22 +71,30 @@ jobs:
       - name: Stage historical tables and model
         run: |
           mkdir -p datos/processed modelos/first_basket_v1
-          if [ -f datos/artifact_v1/tipoff_elo_ratings.parquet ]; then
-            cp datos/artifact_v1/tipoff_elo_ratings.parquet datos/processed/tipoff_elo_ratings.parquet
-          fi
-          if [ -f datos/artifact_v1/player_first_basket_shares.parquet ]; then
-            cp datos/artifact_v1/player_first_basket_shares.parquet datos/processed/player_first_basket_shares.parquet
-          fi
-          if [ -f datos/artifact_v1/first_basket_history.parquet ]; then
-            cp datos/artifact_v1/first_basket_history.parquet datos/processed/first_basket_history.parquet
-          fi
-          if [ -f datos/artifact_v1/model_bundle.joblib ]; then
-            cp datos/artifact_v1/model_bundle.joblib modelos/first_basket_v1/model_bundle.joblib
-          fi
-          if [ -f datos/artifact_v1/metrics.json ]; then
-            cp datos/artifact_v1/metrics.json modelos/first_basket_v1/metrics.json
-          fi
-          ls -la datos/processed modelos/first_basket_v1
+          echo "Contenido descargado en datos/artifact_v1:"
+          find datos/artifact_v1 -maxdepth 5 -type f | sort || true
+
+          copy_first_match() {
+            local filename="$1"
+            local dest="$2"
+            local found
+            found=$(find datos/artifact_v1 -type f -name "$filename" | head -n 1 || true)
+            if [ -n "$found" ]; then
+              cp "$found" "$dest"
+              echo "Copiado $found -> $dest"
+            else
+              echo "AVISO: no se encontró $filename en datos/artifact_v1"
+            fi
+          }
+
+          copy_first_match "tipoff_elo_ratings.parquet" "datos/processed/tipoff_elo_ratings.parquet"
+          copy_first_match "player_first_basket_shares.parquet" "datos/processed/player_first_basket_shares.parquet"
+          copy_first_match "first_basket_history.parquet" "datos/processed/first_basket_history.parquet"
+          copy_first_match "jumps.parquet" "datos/processed/jumps.parquet"
+          copy_first_match "model_bundle.joblib" "modelos/first_basket_v1/model_bundle.joblib"
+          copy_first_match "metrics.json" "modelos/first_basket_v1/metrics.json"
+
+          ls -lh datos/processed modelos/first_basket_v1
 
       - name: Fetch ESPN live slate
         env:
