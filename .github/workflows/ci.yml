@@ -23,13 +23,12 @@ jobs:
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then
             pip install -r requirements.txt
-          else
-            pip install pandas numpy scikit-learn pyarrow pytest requests
           fi
+          pip install pandas numpy scikit-learn pyarrow pytest requests
 
       - name: Run unit tests & smoke check
         run: |
-          PYTHONPATH=. pytest -q
+          PYTHONPATH=. python -m pytest -q
           PYTHONPATH=. python -m scripts.check_pipeline
 
       - name: End-to-end CLI pipeline check
