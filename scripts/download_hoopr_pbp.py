@@ -100,7 +100,6 @@ def _parse_clock_to_seconds_elapsed(val: Any) -> float | None:
 
 
 def _extract_jump_details(text: str) -> tuple[str, str, str]:
-    """Extrae (jugador_1, jugador_2, jugador_que_gana_posesion) del texto de Jumpball."""
     p1 = ""
     p2 = ""
     poss_player = ""
@@ -247,7 +246,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         )
         game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
 
-        # Primera pasada: mapa jugador -> equipo en todo el Q1 para resolver posesiones y anotaciones
         player_to_team: dict[str, str] = {}
         home_seen_players: list[str] = []
         away_seen_players: list[str] = []
@@ -501,4 +499,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()o
+    main()
