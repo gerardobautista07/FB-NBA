@@ -4,11 +4,14 @@ import argparse
 import gzip
 import json
 import os
+import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import joblib
 import numpy as np
 import pandas as pd
+import requests
 
 
 TEAM_ALIAS_MAP = {
@@ -114,12 +117,10 @@ def _load_games_from_slate(slate_path: Path) -> list[dict[str, Any]]:
     if not raw_bytes:
         return []
 
-    # Parquet magic bytes: PAR1
     if raw_bytes.startswith(b"PAR1"):
         df = pd.read_parquet(slate_path)
         return df.to_dict(orient="records")
 
-    # Gzip magic bytes: 1f 8b
     if raw_bytes.startswith(b"\x1f\x8b"):
         try:
             raw_bytes = gzip.decompress(raw_bytes)
@@ -136,7 +137,6 @@ def _load_games_from_slate(slate_path: Path) -> list[dict[str, Any]]:
             continue
 
     if text is None:
-        print(f"Aviso: bytes no decodificables en {slate_path}: {raw_bytes[:32]!r}")
         return []
 
     text = text.strip()
@@ -191,8 +191,27 @@ def predict_slate(
         home_fb_prob = home_tip_prob * tip_scored_rate + away_tip_prob * (1.0 - tip_scored_rate)
         away_fb_prob = 1.0 - home_fb_prob
 
-        home_top = team_shares.get(home_norm, [("N/A", 0.0)])[0]
-        away_top = team_shares.get(away_norm, [("N/A", 0.0)])[0]
+        home_list = team_shares.get(home_norm, [("N/A", 0.0)])
+        away_list = team_shares.get(away_norm, [("N/A", 0.0)])
+        home_top = home_list[0]
+        away_top = away_list[0]
+
+        candidates: list[dict[str, Any]] = []
+        for player_name, share in home_list:
+            if player_name != "N/A" and share > 0:
+                candidates.append({
+                    "player": player_name,
+                    "team": home_norm,
+                    "prob": round(float(home_fb_prob * share), 4),
+                })
+        for player_name, share in away_list:
+            if player_name != "N/A" and share > 0:
+                candidates.append({
+                    "player": player_name,
+                    "team": away_norm,
+                    "prob": round(float(away_fb_prob * share), 4),
+                })
+        candidates.sort(key=lambda x: x["prob"], reverse=True)
 
         rows.append({
             "game_id": game_id,
@@ -204,8 +223,89 @@ def predict_slate(
             "top_home_scorer_prob": round(float(home_fb_prob * home_top[1]), 4),
             "top_away_scorer": away_top[0],
             "top_away_scorer_prob": round(float(away_fb_prob * away_top[1]), 4),
+            "top_3_overall": candidates[:3],
         })
     return rows
+
+
+def log_predictions_to_sqlite(db_path: Path, predictions: list[dict[str, Any]]) -> None:
+    if not predictions:
+        return
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    now_utc = datetime.now(timezone.utc).isoformat()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS prospective_predictions (
+                run_timestamp_utc TEXT NOT NULL,
+                game_id TEXT NOT NULL,
+                matchup TEXT NOT NULL,
+                home_tip_prob REAL,
+                home_first_basket_prob REAL,
+                away_first_basket_prob REAL,
+                top_home_scorer TEXT,
+                top_home_scorer_prob REAL,
+                top_away_scorer TEXT,
+                top_away_scorer_prob REAL,
+                payload_json TEXT,
+                PRIMARY KEY (run_timestamp_utc, game_id)
+            )
+            """
+        )
+        for row in predictions:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO prospective_predictions (
+                    run_timestamp_utc, game_id, matchup,
+                    home_tip_prob, home_first_basket_prob, away_first_basket_prob,
+                    top_home_scorer, top_home_scorer_prob,
+                    top_away_scorer, top_away_scorer_prob, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_utc,
+                    row["game_id"],
+                    row["matchup"],
+                    row["home_tip_prob"],
+                    row["home_first_basket_prob"],
+                    row["away_first_basket_prob"],
+                    row["top_home_scorer"],
+                    row["top_home_scorer_prob"],
+                    row["top_away_scorer"],
+                    row["top_away_scorer_prob"],
+                    json.dumps(row, ensure_ascii=False),
+                ),
+            )
+
+
+def send_telegram_summary(predictions: list[dict[str, Any]]) -> None:
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id or not predictions:
+        return
+
+    lines = ["🏀 *NBA First Basket — Proyección Diaria*"]
+    for p in predictions:
+        top_pick = p["top_3_overall"][0] if p.get("top_3_overall") else None
+        pick_str = (
+            f"{top_pick['player']} ({top_pick['team']}) — {top_pick['prob'] * 100:.1f}%"
+            if top_pick
+            else f"{p['top_home_scorer']} / {p['top_away_scorer']}"
+        )
+        lines.append(
+            f"• *{p['matchup']}* | Tip Local: `{p['home_tip_prob'] * 100:.1f}%`\n"
+            f"  Top 1: *{pick_str}*"
+        )
+
+    url = f"https://api.telegram.org/bot{token}/sendMessage"
+    try:
+        requests.post(
+            url,
+            json={"chat_id": chat_id, "text": "\n".join(lines), "parse_mode": "Markdown"},
+            timeout=15,
+        ).raise_for_status()
+    except Exception as exc:
+        print(f"Aviso: no se pudo enviar resumen Telegram ({exc}).")
 
 
 def main() -> None:
@@ -227,6 +327,8 @@ def main() -> None:
         default=Path(os.environ.get("MODEL_PATH", "modelos/first_basket_v1/model_bundle.joblib")),
     )
     parser.add_argument("--output", type=Path, default=Path("datos/daily/predictions.json"))
+    parser.add_argument("--ledger-db", type=Path, default=Path("datos/daily/first_basket_ledger.sqlite"))
+    parser.add_argument("--notify-telegram", action="store_true")
     args = parser.parse_args()
 
     games = _load_games_from_slate(args.slate)
@@ -246,10 +348,12 @@ def main() -> None:
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(predictions, indent=2), encoding="utf-8")
+    log_predictions_to_sqlite(args.ledger_db, predictions)
+
+    if args.notify_telegram:
+        send_telegram_summary(predictions)
 
     print(json.dumps(predictions, indent=2))
-    if predictions:
-        print(pd.DataFrame(predictions).to_string(index=False))
 
 
 if __name__ == "__main__":
