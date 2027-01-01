@@ -41,11 +41,9 @@ jobs:
           rows = []
           for gid in range(1, 31):
               home, away = ("BOS", "LAL") if gid % 2 == 0 else ("DEN", "MIA")
-              tip_winner = home if gid % 3 != 0 else away
-              # En ~30% de los juegos anota el equipo que NO ganó el salto (clase 0)
-              scorer_team = away if (gid % 3 == 0 and tip_winner == home) else (
-                  home if (gid % 4 == 0 and tip_winner == away) else tip_winner
-              )
+              tip_winner = home
+              # 1 de cada 3 juegos anota el rival (clase 0), 2 de cada 3 el ganador del salto (clase 1)
+              scorer_team = away if gid % 3 == 0 else home
               scorer = "J. Tatum" if scorer_team in ("BOS", "DEN") else "A. Davis"
               rows.extend([
                   {
