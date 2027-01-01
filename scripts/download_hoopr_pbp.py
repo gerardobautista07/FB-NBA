@@ -88,7 +88,6 @@ def _parse_clock_to_seconds_elapsed(val: Any) -> float | None:
 
 
 def _extract_jump_players(text: str) -> tuple[str | None, str | None]:
-    # Soporta formatos: "Jump ball A vs. B", "A vs. B: ...", "A jumps vs B"
     m = re.search(
         r"(?:Jump ball\s+)?([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})\s+(?:vs\.?|jumps\s+vs\.?)\s+([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})",
         text,
@@ -178,6 +177,7 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
 
     records: list[dict[str, Any]] = []
     jump_records: list[dict[str, Any]] = []
+    debug_jump_samples: list[str] = []
 
     for gid, grp in work.groupby("_game_id", sort=False):
         texts = grp[col_text].fillna("").astype(str).tolist() if col_text else [""] * len(grp)
@@ -237,21 +237,23 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
             is_jump_row = (
                 "jump ball" in t_low
                 or "jumpball" in t_low
+                or "opening tip" in t_low
                 or "jump ball" in low
-                or ("vs." in low and idx <= 3)
-                or ("gains possession" in low and idx <= 3)
-                or ("tips to" in low and idx <= 3)
+                or ("vs." in low and idx <= 4)
+                or ("gains possession" in low and idx <= 4)
+                or ("tips to" in low and idx <= 4)
             )
 
             if is_jump_row and not seen_jump_event:
                 seen_jump_event = True
+                if len(debug_jump_samples) < 5:
+                    debug_jump_samples.append(f"type={types[idx]!r} | team={tm!r} | text={txt!r}")
                 p1_txt, p2_txt = _extract_jump_players(txt)
                 jump_p1 = a1 or p1_txt or ""
                 jump_p2 = a2 or p2_txt or ""
                 if tm:
                     tip_winner_team = tm
 
-            # Si la fila del salto no traía team_abbreviation, el primer equipo que actúa tras el salto ganó la posesión
             if seen_jump_event and not is_jump_row and not first_poss_team and tm:
                 first_poss_team = tm
                 if not tip_winner_team:
@@ -305,8 +307,25 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         if not tip_winner_team and first_poss_team:
             tip_winner_team = first_poss_team
 
-        if tip_winner_team and jump_p1 and jump_p2:
-            tip_winner_player = jump_p1 if tip_winner_team == home_team else jump_p2
+        loser_team = ""
+        if tip_winner_team and home_team and away_team:
+            loser_team = away_team if tip_winner_team == home_team else home_team
+
+        if not jump_p1 and home_team:
+            jump_p1 = home_seen_players[0] if home_seen_players else f"{home_team}_STARTER"
+        if not jump_p2 and away_team:
+            jump_p2 = away_seen_players[0] if away_seen_players else f"{away_team}_STARTER"
+
+        if tip_winner_team:
+            if tip_winner_team == home_team:
+                tip_winner_player = jump_p1
+                loser_player = jump_p2
+            else:
+                tip_winner_player = jump_p2
+                loser_player = jump_p1
+        else:
+            tip_winner_player = jump_p1
+            loser_player = jump_p2
 
         is_home_scorer = (first_scorer_team == home_team) if (first_scorer_team and home_team) else False
         opponent_team = away_team if is_home_scorer else home_team
@@ -341,17 +360,20 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
             "is_free_throw_first_basket": is_ft_fb,
         })
 
-        if jump_p1 and jump_p2 and tip_winner_team:
-            loser_player = jump_p2 if tip_winner_player == jump_p1 else jump_p1
-            loser_team = away_team if tip_winner_team == home_team else home_team
+        if tip_winner_player and loser_player and tip_winner_player != loser_player:
             jump_records.append({
                 "game_id": gid,
                 "game_date": game_date,
-                "winner_player": tip_winner_player or jump_p1,
+                "winner_player": tip_winner_player,
                 "loser_player": loser_player,
                 "winner_team": tip_winner_team,
                 "loser_team": loser_team,
             })
+
+    if debug_jump_samples:
+        print("Muestras de filas de salto detectadas:")
+        for sample in debug_jump_samples:
+            print("  ", sample)
 
     return pd.DataFrame(records, columns=OUTPUT_COLUMNS), pd.DataFrame(jump_records)
 
