@@ -6,6 +6,10 @@ on:
     - cron: "0 17 * * *"
   workflow_dispatch:
     inputs:
+      slate_date:
+        description: "Fecha YYYYMMDD (opcional, por defecto hoy UTC)"
+        required: false
+        default: ""
       slate_path:
         description: "Ruta opcional a un archivo de jornada (CSV o Parquet)"
         required: false
@@ -30,6 +34,25 @@ jobs:
             pip install -r requirements.txt
           fi
           pip install pandas numpy scikit-learn pyarrow joblib requests
+
+      - name: Fetch ESPN daily slate
+        env:
+          SLATE_DATE: ${{ inputs.slate_date }}
+          SLATE_INPUT: ${{ inputs.slate_path }}
+        run: |
+          mkdir -p datos/tmp
+          if [ -n "$SLATE_INPUT" ] && [ -f "$SLATE_INPUT" ]; then
+            cp "$SLATE_INPUT" datos/tmp/active_slate.parquet || cp "$SLATE_INPUT" datos/tmp/active_slate.csv
+            echo "Usando slate manual: $SLATE_INPUT"
+            exit 0
+          fi
+
+          DATE_ARG=""
+          if [ -n "$SLATE_DATE" ]; then
+            DATE_ARG="--date $SLATE_DATE"
+          fi
+
+          PYTHONPATH=. python -m scripts.fetch_espn_slate $DATE_ARG --output datos/tmp/espn_slate.parquet || true
 
       - name: Resolve model bundle & tables (fallback to CI sample if absent)
         run: |
@@ -77,8 +100,6 @@ jobs:
           fi
 
       - name: Run daily slate predictions
-        env:
-          SLATE_INPUT: ${{ inputs.slate_path }}
         run: |
           ELO_PATH="datos/tipoff_elo_ratings.parquet"
           SHARES_PATH="datos/player_first_basket_shares.parquet"
@@ -89,8 +110,15 @@ jobs:
           [ -f "$BUNDLE_PATH" ] || BUNDLE_PATH="datos/tmp/model_v1/model_bundle.joblib"
 
           SLATE_ARGS=""
-          if [ -n "$SLATE_INPUT" ]; then
-            SLATE_ARGS="--slate $SLATE_INPUT"
+          if [ -f "datos/tmp/active_slate.parquet" ]; then
+            SLATE_ARGS="--slate datos/tmp/active_slate.parquet"
+          elif [ -f "datos/tmp/active_slate.csv" ]; then
+            SLATE_ARGS="--slate datos/tmp/active_slate.csv"
+          elif [ -f "datos/tmp/espn_slate.parquet" ]; then
+            COUNT=$(PYTHONPATH=. python -c "import pandas as pd; print(len(pd.read_parquet('datos/tmp/espn_slate.parquet')))")
+            if [ "$COUNT" -gt 0 ]; then
+              SLATE_ARGS="--slate datos/tmp/espn_slate.parquet"
+            fi
           fi
 
           PYTHONPATH=. python -m scripts.run_slate \
@@ -114,5 +142,6 @@ jobs:
           name: daily-first-basket-slate
           retention-days: 14
           path: |
+            datos/tmp/espn_slate.parquet
             datos/tmp/slate_predictions.parquet
             datos/tmp/slate_predictions.csv
