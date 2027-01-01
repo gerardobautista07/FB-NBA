@@ -1,0 +1,29 @@
+name
+:
+First Basket CI
+
+
+on
+:
+
+
+push
+:
+1 key
+
+pull_request
+:
+null
+
+workflow_dispatch
+:
+null
+
+
+jobs
+:
+
+
+verify
+:
+2 keys
