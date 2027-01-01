@@ -65,6 +65,10 @@ def normalize_team(abbrev: Any) -> str:
     return TEAM_ALIAS_MAP.get(raw, raw)
 
 
+def _norm_player_key(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
 def _pick_col(df: pd.DataFrame, candidates: list[str]) -> str | None:
     lower_map = {c.lower(): c for c in df.columns}
     for cand in candidates:
@@ -87,20 +91,35 @@ def _parse_clock_to_seconds_elapsed(val: Any) -> float | None:
     return float(np.clip(720.0 - (mins * 60.0 + secs), 0.0, 720.0))
 
 
-def _extract_jump_players(text: str) -> tuple[str | None, str | None]:
-    m = re.search(
-        r"(?:Jump ball\s+)?([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})\s+(?:vs\.?|jumps\s+vs\.?)\s+([A-Z][a-zA-Z'\.\-]+(?:\s+[A-Z][a-zA-Z'\.\-]+){0,2})",
+def _extract_jump_details(text: str) -> tuple[str, str, str]:
+    """Extrae (jugador_1, jugador_2, jugador_que_gana_posesion) del texto de Jumpball."""
+    p1 = ""
+    p2 = ""
+    poss_player = ""
+
+    m_vs = re.search(
+        r"(?:Jump ball\s+)?(.+?)\s+vs\.?\s+(.+?)(?:\s*\(|$|:)",
+        text.strip(),
+        flags=re.IGNORECASE,
+    )
+    if m_vs:
+        p1 = m_vs.group(1).strip()
+        p2 = m_vs.group(2).strip()
+
+    m_poss = re.search(
+        r"\(([^()]+?)\s+(?:gains possession|tips to[^)]*)\)",
         text,
         flags=re.IGNORECASE,
     )
-    if not m:
-        return None, None
-    return m.group(1).strip(), m.group(2).strip()
+    if m_poss:
+        poss_player = m_poss.group(1).strip()
+
+    return p1, p2, poss_player
 
 
 def _extract_player_from_text(text: str) -> str:
     m = re.match(
-        r"^([A-Z]\.\s*[A-Za-z'\-]+|[A-Za-z'\-]+(?:\s+[A-Za-z'\-]+){1,2})\s+(?:makes|misses|bad pass|lost ball|turnover|foul)",
+        r"^([A-Z]\.\s*[A-Za-z'\-]+|[A-Za-z'\-]+(?:\s+[A-Za-z'\-]+){1,3})\s+(?:makes|misses|bad pass|lost ball|turnover|foul|blocks|steals|rebound)",
         text.strip(),
         flags=re.IGNORECASE,
     )
@@ -151,7 +170,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
     col_type = _pick_col(pbp, ["type_text", "play_type", "event_type"])
     col_team = _pick_col(pbp, ["team_abbreviation", "team_abbrev", "team_tricode"])
     col_athlete_1 = _pick_col(pbp, ["athlete_name_1", "athlete_name", "player_name"])
-    col_athlete_2 = _pick_col(pbp, ["athlete_name_2"])
     col_scoring = _pick_col(pbp, ["scoring_play", "is_scoring"])
     col_clock = _pick_col(pbp, ["clock_display_value", "clock"])
     col_home = _pick_col(pbp, ["home_team_abbrev", "home_abbreviation", "home_team"])
@@ -184,7 +202,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         types = grp[col_type].fillna("").astype(str).tolist() if col_type else [""] * len(grp)
         teams = [normalize_team(v) for v in grp[col_team].tolist()] if col_team else [""] * len(grp)
         ath1 = grp[col_athlete_1].fillna("").astype(str).str.strip().tolist() if col_athlete_1 else [""] * len(grp)
-        ath2 = grp[col_athlete_2].fillna("").astype(str).str.strip().tolist() if col_athlete_2 else [""] * len(grp)
         scoring = grp[col_scoring].fillna(False).astype(bool).tolist() if col_scoring else [False] * len(grp)
         clocks = grp[col_clock].tolist() if col_clock else [None] * len(grp)
         xs = pd.to_numeric(grp[col_coord_x], errors="coerce").tolist() if col_coord_x else [np.nan] * len(grp)
@@ -202,13 +219,18 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
         )
         game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
 
+        # Mapa jugador -> equipo en el Q1 para resolver quién ganó el salto por "(Jugador gains possession)"
+        player_to_team: dict[str, str] = {}
         home_seen_players: list[str] = []
         away_seen_players: list[str] = []
 
         jump_p1 = ""
         jump_p2 = ""
+        poss_player = ""
         tip_winner_team = ""
         tip_winner_player = ""
+        loser_player = ""
+        loser_team = ""
         first_poss_team = ""
         first_shooter_name = ""
         first_shooter_team = ""
@@ -231,7 +253,6 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
             t_low = types[idx].lower()
             tm = teams[idx]
             a1 = ath1[idx] or _extract_player_from_text(txt)
-            a2 = ath2[idx]
             is_sc = scoring[idx]
 
             is_jump_row = (
@@ -239,34 +260,29 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
                 or "jumpball" in t_low
                 or "opening tip" in t_low
                 or "jump ball" in low
-                or ("vs." in low and idx <= 4)
-                or ("gains possession" in low and idx <= 4)
-                or ("tips to" in low and idx <= 4)
+                or ("vs." in low and idx <= 5)
             )
+
+            if not is_jump_row and a1 and tm:
+                player_to_team[_norm_player_key(a1)] = tm
+                if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
+                    home_seen_players.append(a1)
+                elif tm == away_team and a1 not in away_seen_players and len(away_seen_players) < 5:
+                    away_seen_players.append(a1)
 
             if is_jump_row and not seen_jump_event:
                 seen_jump_event = True
                 if len(debug_jump_samples) < 5:
                     debug_jump_samples.append(f"type={types[idx]!r} | team={tm!r} | text={txt!r}")
-                p1_txt, p2_txt = _extract_jump_players(txt)
-                jump_p1 = a1 or p1_txt or ""
-                jump_p2 = a2 or p2_txt or ""
+                p1_txt, p2_txt, poss_txt = _extract_jump_details(txt)
+                jump_p1 = p1_txt or a1
+                jump_p2 = p2_txt
+                poss_player = poss_txt
                 if tm:
                     tip_winner_team = tm
 
             if seen_jump_event and not is_jump_row and not first_poss_team and tm:
                 first_poss_team = tm
-                if not tip_winner_team:
-                    tip_winner_team = tm
-
-            if not seen_jump_event and not first_poss_team and tm and not is_jump_row:
-                first_poss_team = tm
-
-            if a1 and tm and not is_jump_row:
-                if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
-                    home_seen_players.append(a1)
-                elif tm == away_team and a1 not in away_seen_players and len(away_seen_players) < 5:
-                    away_seen_players.append(a1)
 
             is_turnover = "turnover" in low or "bad pass" in low or "lost ball" in low
             is_shot_attempt = is_sc or any(
@@ -295,37 +311,40 @@ def extract_first_basket_features(pbp: pd.DataFrame, season: int) -> tuple[pd.Da
                 else:
                     missed_before_fb += 1
 
-            if found_first_basket and len(home_seen_players) >= 5 and len(away_seen_players) >= 5:
-                break
-
         if not home_team or not away_team:
             distinct_teams = [t for t in dict.fromkeys(teams) if t]
             if len(distinct_teams) >= 2:
                 home_team = home_team or distinct_teams[0]
                 away_team = away_team or distinct_teams[1]
 
+        # Resolver equipo ganador del salto por jugador que ganó la posesión
+        if poss_player:
+            mapped_team = player_to_team.get(_norm_player_key(poss_player), "")
+            if mapped_team:
+                tip_winner_team = mapped_team
+
         if not tip_winner_team and first_poss_team:
             tip_winner_team = first_poss_team
 
-        loser_team = ""
-        if tip_winner_team and home_team and away_team:
-            loser_team = away_team if tip_winner_team == home_team else home_team
+        if not first_poss_team and tip_winner_team:
+            first_poss_team = tip_winner_team
 
-        if not jump_p1 and home_team:
-            jump_p1 = home_seen_players[0] if home_seen_players else f"{home_team}_STARTER"
-        if not jump_p2 and away_team:
-            jump_p2 = away_seen_players[0] if away_seen_players else f"{away_team}_STARTER"
+        # Determinar quién de los dos centros ganó el salto
+        p1_team = player_to_team.get(_norm_player_key(jump_p1), "") if jump_p1 else ""
+        p2_team = player_to_team.get(_norm_player_key(jump_p2), "") if jump_p2 else ""
 
-        if tip_winner_team:
-            if tip_winner_team == home_team:
-                tip_winner_player = jump_p1
-                loser_player = jump_p2
-            else:
-                tip_winner_player = jump_p2
-                loser_player = jump_p1
-        else:
+        if tip_winner_team and p1_team == tip_winner_team and p2_team != tip_winner_team:
             tip_winner_player = jump_p1
             loser_player = jump_p2
+            loser_team = p2_team or (away_team if tip_winner_team == home_team else home_team)
+        elif tip_winner_team and p2_team == tip_winner_team and p1_team != tip_winner_team:
+            tip_winner_player = jump_p2
+            loser_player = jump_p1
+            loser_team = p1_team or (away_team if tip_winner_team == home_team else home_team)
+        else:
+            tip_winner_player = jump_p1 or poss_player
+            loser_player = jump_p2
+            loser_team = away_team if tip_winner_team == home_team else home_team
 
         is_home_scorer = (first_scorer_team == home_team) if (first_scorer_team and home_team) else False
         opponent_team = away_team if is_home_scorer else home_team
