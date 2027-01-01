@@ -2,22 +2,24 @@ name: Daily First Basket Slate
 
 on:
   schedule:
-    # 17:00 UTC (~11:00 CST / 12:00 EST) antes de la jornada NBA
-    - cron: "0 17 * * *"
+    - cron: "0 16 * * *"
   workflow_dispatch:
     inputs:
-      slate_date:
-        description: "Fecha YYYYMMDD (opcional, por defecto hoy UTC)"
+      date:
+        description: "Fecha YYYY-MM-DD (vacío = hoy en ESPN)"
         required: false
         default: ""
-      slate_path:
-        description: "Ruta opcional a un archivo de jornada (CSV o Parquet)"
+      artifact_run_id:
+        description: "Run ID específico de Train Historical (opcional)"
         required: false
         default: ""
 
 jobs:
-  predict_slate:
+  daily_slate:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -35,113 +37,62 @@ jobs:
           fi
           pip install pandas numpy scikit-learn pyarrow joblib requests
 
-      - name: Fetch ESPN daily slate
+      - name: Download historical artifact (if not present)
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: first-basket-historical-v1
+          path: datos/artifact_v1
+
+      - name: Stage historical tables and model
+        run: |
+          mkdir -p datos/processed modelos/first_basket_v1
+          if [ -f datos/artifact_v1/tipoff_elo_ratings.parquet ]; then
+            cp datos/artifact_v1/tipoff_elo_ratings.parquet datos/processed/tipoff_elo_ratings.parquet
+          fi
+          if [ -f datos/artifact_v1/player_first_basket_shares.parquet ]; then
+            cp datos/artifact_v1/player_first_basket_shares.parquet datos/processed/player_first_basket_shares.parquet
+          fi
+          if [ -f datos/artifact_v1/first_basket_history.parquet ]; then
+            cp datos/artifact_v1/first_basket_history.parquet datos/processed/first_basket_history.parquet
+          fi
+          if [ -f datos/artifact_v1/model_bundle.joblib ]; then
+            cp datos/artifact_v1/model_bundle.joblib modelos/first_basket_v1/model_bundle.joblib
+          fi
+          if [ -f datos/artifact_v1/metrics.json ]; then
+            cp datos/artifact_v1/metrics.json modelos/first_basket_v1/metrics.json
+          fi
+          ls -la datos/processed modelos/first_basket_v1
+
+      - name: Fetch ESPN live slate
         env:
-          SLATE_DATE: ${{ inputs.slate_date }}
-          SLATE_INPUT: ${{ inputs.slate_path }}
+          SLATE_DATE: ${{ inputs.date }}
         run: |
-          mkdir -p datos/tmp
-          if [ -n "$SLATE_INPUT" ] && [ -f "$SLATE_INPUT" ]; then
-            cp "$SLATE_INPUT" datos/tmp/active_slate.parquet || cp "$SLATE_INPUT" datos/tmp/active_slate.csv
-            echo "Usando slate manual: $SLATE_INPUT"
-            exit 0
-          fi
-
-          DATE_ARG=""
+          mkdir -p datos/daily
           if [ -n "$SLATE_DATE" ]; then
-            DATE_ARG="--date $SLATE_DATE"
+            PYTHONPATH=. python -m scripts.fetch_espn_slate --date "$SLATE_DATE" --output datos/daily/slate.json
+          else
+            PYTHONPATH=. python -m scripts.fetch_espn_slate --output datos/daily/slate.json
           fi
 
-          PYTHONPATH=. python -m scripts.fetch_espn_slate $DATE_ARG --output datos/tmp/espn_slate.parquet || true
-
-      - name: Resolve model bundle & tables (fallback to CI sample if absent)
+      - name: Run First Basket predictions
+        env:
+          ELO_PATH: datos/processed/tipoff_elo_ratings.parquet
+          SHARES_PATH: datos/processed/player_first_basket_shares.parquet
+          MODEL_PATH: modelos/first_basket_v1/model_bundle.joblib
         run: |
-          mkdir -p datos/tmp modelos/first_basket_v1
-          if [ ! -f modelos/first_basket_v1/model_bundle.joblib ] || [ ! -f datos/tipoff_elo_ratings.parquet ] || [ ! -f datos/player_first_basket_shares.parquet ]; then
-            PYTHONPATH=. python - << 'EOF'
-          from pathlib import Path
-          import pandas as pd
-
-          Path("datos/tmp").mkdir(parents=True, exist_ok=True)
-          rows = []
-          for gid in range(1, 31):
-              home, away = ("BOS", "LAL") if gid % 2 == 0 else ("DEN", "MIA")
-              tip_winner = home
-              scorer_team = away if gid % 3 == 0 else home
-              scorer = "J. Tatum" if scorer_team in ("BOS", "DEN") else "A. Davis"
-              rows.extend([
-                  {
-                      "game_id": f"401500{gid:03d}",
-                      "period": 1,
-                      "sequence_number": 1,
-                      "scoring_play": False,
-                      "team_abbreviation": tip_winner,
-                      "athlete_name": "",
-                      "text": "Jump ball A. Horford vs. A. Davis: tip to J. Tatum",
-                  },
-                  {
-                      "game_id": f"401500{gid:03d}",
-                      "period": 1,
-                      "sequence_number": 2,
-                      "scoring_play": True,
-                      "team_abbreviation": scorer_team,
-                      "athlete_name": scorer,
-                      "text": f"{scorer} makes 2-pt jump shot",
-                  },
-              ])
-          pd.DataFrame(rows).to_parquet("datos/tmp/hoopr_sample.parquet", index=False)
-          EOF
-
-            PYTHONPATH=. python -m scripts.backfill_first_basket --input datos/tmp/hoopr_sample.parquet --output datos/tmp/history.parquet
-            PYTHONPATH=. python -m scripts.extract_jump_balls --input datos/tmp/hoopr_sample.parquet --output datos/tmp/jumps.parquet
-            PYTHONPATH=. python -m scripts.build_tipoff_elo_table --input datos/tmp/jumps.parquet --games-out datos/tmp/elo_games.parquet --ratings-out datos/tmp/elo_ratings.parquet
-            PYTHONPATH=. python -m scripts.build_player_shares --input datos/tmp/history.parquet --output datos/tmp/shares.parquet
-            PYTHONPATH=. python -m scripts.train_first_basket --input datos/tmp/history.parquet --out-dir datos/tmp/model_v1
-          fi
-
-      - name: Run daily slate predictions
-        run: |
-          ELO_PATH="datos/tipoff_elo_ratings.parquet"
-          SHARES_PATH="datos/player_first_basket_shares.parquet"
-          BUNDLE_PATH="modelos/first_basket_v1/model_bundle.joblib"
-
-          [ -f "$ELO_PATH" ] || ELO_PATH="datos/tmp/elo_ratings.parquet"
-          [ -f "$SHARES_PATH" ] || SHARES_PATH="datos/tmp/shares.parquet"
-          [ -f "$BUNDLE_PATH" ] || BUNDLE_PATH="datos/tmp/model_v1/model_bundle.joblib"
-
-          SLATE_ARGS=""
-          if [ -f "datos/tmp/active_slate.parquet" ]; then
-            SLATE_ARGS="--slate datos/tmp/active_slate.parquet"
-          elif [ -f "datos/tmp/active_slate.csv" ]; then
-            SLATE_ARGS="--slate datos/tmp/active_slate.csv"
-          elif [ -f "datos/tmp/espn_slate.parquet" ]; then
-            COUNT=$(PYTHONPATH=. python -c "import pandas as pd; print(len(pd.read_parquet('datos/tmp/espn_slate.parquet')))")
-            if [ "$COUNT" -gt 0 ]; then
-              SLATE_ARGS="--slate datos/tmp/espn_slate.parquet"
-            fi
-          fi
-
-          PYTHONPATH=. python -m scripts.run_slate \
-            $SLATE_ARGS \
+          PYTHONPATH=. python -m scripts.predict_daily_slate \
+            --slate datos/daily/slate.json \
             --elo "$ELO_PATH" \
             --shares "$SHARES_PATH" \
-            --model-bundle "$BUNDLE_PATH" \
-            --output datos/tmp/slate_predictions.parquet
+            --model "$MODEL_PATH" \
+            --output datos/daily/predictions.json
 
-          PYTHONPATH=. python - << 'EOF'
-          import pandas as pd
-          df = pd.read_parquet("datos/tmp/slate_predictions.parquet")
-          df.to_csv("datos/tmp/slate_predictions.csv", index=False)
-          print(df.to_string(index=False))
-          EOF
-
-      - name: Upload daily slate artifacts
-        if: always()
+      - name: Upload daily predictions
         uses: actions/upload-artifact@v4
         with:
-          name: daily-first-basket-slate
-          retention-days: 14
+          name: first-basket-daily-slate
+          retention-days: 7
           path: |
-            datos/tmp/espn_slate.parquet
-            datos/tmp/slate_predictions.parquet
-            datos/tmp/slate_predictions.csv
+            datos/daily/slate.json
+            datos/daily/predictions.json
