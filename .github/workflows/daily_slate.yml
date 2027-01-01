@@ -10,7 +10,7 @@ on:
         required: false
         default: ""
       artifact_run_id:
-        description: "Run ID específico de Train Historical (opcional)"
+        description: "Run ID específico de Train Historical (vacío = último exitoso)"
         required: false
         default: ""
 
@@ -37,11 +37,35 @@ jobs:
           fi
           pip install pandas numpy scikit-learn pyarrow joblib requests
 
-      - name: Download historical artifact (if not present)
+      - name: Resolve latest Train Historical run ID
+        id: resolve_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_RUN_ID: ${{ inputs.artifact_run_id }}
+        run: |
+          if [ -n "$INPUT_RUN_ID" ]; then
+            echo "run_id=$INPUT_RUN_ID" >> "$GITHUB_OUTPUT"
+            echo "Usando Run ID manual: $INPUT_RUN_ID"
+          else
+            LATEST_ID=$(gh run list \
+              --repo "${{ github.repository }}" \
+              --workflow "Train Historical First Basket" \
+              --status success \
+              --limit 1 \
+              --json databaseId \
+              --jq '.[0].databaseId')
+            echo "run_id=$LATEST_ID" >> "$GITHUB_OUTPUT"
+            echo "Usando último Run ID exitoso: $LATEST_ID"
+          fi
+
+      - name: Download historical artifact
+        if: steps.resolve_run.outputs.run_id != ''
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
           name: first-basket-historical-v1
+          run-id: ${{ steps.resolve_run.outputs.run_id }}
+          github-token: ${{ github.token }}
           path: datos/artifact_v1
 
       - name: Stage historical tables and model
