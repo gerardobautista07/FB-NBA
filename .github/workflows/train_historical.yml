@@ -1,0 +1,85 @@
+name: Train Historical First Basket
+
+on:
+  workflow_dispatch:
+    inputs:
+      seasons:
+        description: "Temporadas separadas por espacio (ej. 2024 2025 2026)"
+        required: true
+        default: "2024 2025 2026"
+      val_ratio:
+        description: "Proporción de validación (ej. 0.20)"
+        required: false
+        default: "0.20"
+
+jobs:
+  train_historical:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then
+            pip install -r requirements.txt
+          fi
+          pip install pandas numpy scikit-learn pyarrow joblib requests
+
+      - name: Download & extract hoopR historical PBP
+        env:
+          SEASONS: ${{ inputs.seasons }}
+        run: |
+          mkdir -p datos/raw/hoopr datos/processed modelos/first_basket_v1
+          PYTHONPATH=. python -m scripts.download_hoopr_pbp \
+            --seasons $SEASONS \
+            --raw-dir datos/raw/hoopr \
+            --output datos/processed/first_basket_history.parquet \
+            --audit-out datos/processed/hoopr_coverage_audit.json
+
+      - name: Build Elo & player shares tables
+        run: |
+          PYTHONPATH=. python -m scripts.extract_jump_balls \
+            --input datos/raw/hoopr \
+            --output datos/processed/jumps.parquet || true
+
+          if [ -f datos/processed/jumps.parquet ]; then
+            PYTHONPATH=. python -m scripts.build_tipoff_elo_table \
+              --input datos/processed/jumps.parquet \
+              --games-out datos/processed/elo_games.parquet \
+              --ratings-out datos/processed/tipoff_elo_ratings.parquet || true
+          fi
+
+          PYTHONPATH=. python -m scripts.build_player_shares \
+            --input datos/processed/first_basket_history.parquet \
+            --output datos/processed/player_first_basket_shares.parquet || true
+
+      - name: Train & calibrate First Basket model
+        env:
+          VAL_RATIO: ${{ inputs.val_ratio }}
+        run: |
+          PYTHONPATH=. python -m scripts.train_first_basket \
+            --input datos/processed/first_basket_history.parquet \
+            --out-dir modelos/first_basket_v1 \
+            --val-ratio "$VAL_RATIO"
+
+      - name: Upload historical model & tables
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: first-basket-historical-v1
+          retention-days: 30
+          path: |
+            datos/processed/hoopr_coverage_audit.json
+            datos/processed/first_basket_history.parquet
+            datos/processed/tipoff_elo_ratings.parquet
+            datos/processed/player_first_basket_shares.parquet
+            modelos/first_basket_v1/metrics.json
+            modelos/first_basket_v1/model_bundle.joblib
