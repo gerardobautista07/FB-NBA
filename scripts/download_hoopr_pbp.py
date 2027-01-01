@@ -90,7 +90,6 @@ TEAM_ALIAS_MAP = {
     "RAPTORS": "TOR",
 }
 
-# IDs estándar de ESPN NBA
 ESPN_TEAM_ID_MAP = {
     "1": "ATL",
     "2": "BOS",
@@ -163,11 +162,16 @@ def _clean_id_str(val: Any) -> str:
     return s
 
 
-def normalize_team(abbrev: Any) -> str:
-    if abbrev is None or (isinstance(abbrev, float) and np.isnan(abbrev)):
+def _clean_str(val: Any) -> str:
+    if val is None or (isinstance(val, float) and np.isnan(val)):
         return ""
-    raw = str(abbrev).strip().upper()
-    if not raw or raw in ("NAN", "NONE", "NULL"):
+    s = str(val).strip()
+    return "" if s.upper() in ("NAN", "NONE", "NULL") else s
+
+
+def normalize_team(abbrev: Any) -> str:
+    raw = _clean_str(abbrev).upper()
+    if not raw:
         return ""
     cleaned_num = _clean_id_str(raw)
     if cleaned_num in ESPN_TEAM_ID_MAP:
@@ -242,7 +246,9 @@ def _extract_player_from_text(text: str) -> str:
     return m.group(1).strip() if m else ""
 
 
-def _classify_shot_type(text: str, is_scoring: bool) -> str:
+def _classify_shot_type(text: str, is_scoring: bool, is_ft_flag: bool = False) -> str:
+    if is_ft_flag:
+        return "free_throw"
     low = text.lower()
     if "free throw" in low:
         return "free_throw"
@@ -278,7 +284,6 @@ def download_season_parquet(season: int, raw_dir: Path) -> Path:
 def _lookup_team(player_to_team: dict[str, str], name: str) -> str:
     if not name:
         return ""
-    # Si el texto trae nombre de ciudad/equipo (ej. "Sacramento gains possession")
     as_team = normalize_team(name)
     if len(as_team) == 3 and as_team in ESPN_TEAM_ID_MAP.values():
         return as_team
@@ -313,16 +318,23 @@ def extract_first_basket_features(
         raise ValueError("El parquet de hoopR no contiene game_id.")
 
     col_period = _pick_col(pbp, ["period_number", "period", "qtr"])
-    col_seq = _pick_col(pbp, ["sequence_number", "id", "play_id"])
+    col_seq = _pick_col(pbp, ["sequence_number", "order_index", "id", "play_id"])
     col_text = _pick_col(pbp, ["text", "description"])
     col_type = _pick_col(pbp, ["type_text", "play_type", "event_type"])
     col_team = _pick_col(
         pbp,
-        ["team_abbreviation", "team_abbrev", "team_tricode", "team_id", "possession_team_id"],
+        ["team_abbreviation", "team_abbrev", "team_tricode", "team_id", "offense_team_id"],
     )
     col_team_id = _pick_col(pbp, ["team_id"])
+    col_offense_team_id = _pick_col(pbp, ["offense_team_id"])
     col_athlete_1 = _pick_col(pbp, ["athlete_name_1", "athlete_name", "player_name"])
+    col_shooter_name = _pick_col(pbp, ["shooter_player_name"])
     col_scoring = _pick_col(pbp, ["scoring_play", "is_scoring"])
+    col_is_ft = _pick_col(pbp, ["is_free_throw"])
+    col_is_jump = _pick_col(pbp, ["is_jump_ball"])
+    col_jb_winner = _pick_col(pbp, ["jump_ball_winner_player_name"])
+    col_jb_loser = _pick_col(pbp, ["jump_ball_loser_player_name"])
+    col_jb_recoverer = _pick_col(pbp, ["jump_ball_recoverer_player_name"])
     col_clock = _pick_col(pbp, ["clock_display_value", "clock"])
     col_home = _pick_col(
         pbp,
@@ -357,13 +369,20 @@ def extract_first_basket_features(
     jump_records: list[dict[str, Any]] = []
 
     for gid, grp in work.groupby("_game_id", sort=False):
-        texts = grp[col_text].fillna("").astype(str).tolist() if col_text else [""] * len(grp)
-        types = grp[col_type].fillna("").astype(str).tolist() if col_type else [""] * len(grp)
-        ath1 = grp[col_athlete_1].fillna("").astype(str).str.strip().tolist() if col_athlete_1 else [""] * len(grp)
-        scoring = grp[col_scoring].fillna(False).astype(bool).tolist() if col_scoring else [False] * len(grp)
-        clocks = grp[col_clock].tolist() if col_clock else [None] * len(grp)
-        xs = pd.to_numeric(grp[col_coord_x], errors="coerce").tolist() if col_coord_x else [np.nan] * len(grp)
-        ys = pd.to_numeric(grp[col_coord_y], errors="coerce").tolist() if col_coord_y else [np.nan] * len(grp)
+        n = len(grp)
+        texts = grp[col_text].fillna("").astype(str).tolist() if col_text else [""] * n
+        types = grp[col_type].fillna("").astype(str).tolist() if col_type else [""] * n
+        ath1 = [_clean_str(v) for v in grp[col_athlete_1].tolist()] if col_athlete_1 else [""] * n
+        shooters = [_clean_str(v) for v in grp[col_shooter_name].tolist()] if col_shooter_name else [""] * n
+        scoring = grp[col_scoring].fillna(False).astype(bool).tolist() if col_scoring else [False] * n
+        is_ft_flags = grp[col_is_ft].fillna(False).astype(bool).tolist() if col_is_ft else [False] * n
+        is_jump_flags = grp[col_is_jump].fillna(False).astype(bool).tolist() if col_is_jump else [False] * n
+        jb_winners = [_clean_str(v) for v in grp[col_jb_winner].tolist()] if col_jb_winner else [""] * n
+        jb_losers = [_clean_str(v) for v in grp[col_jb_loser].tolist()] if col_jb_loser else [""] * n
+        jb_recoverers = [_clean_str(v) for v in grp[col_jb_recoverer].tolist()] if col_jb_recoverer else [""] * n
+        clocks = grp[col_clock].tolist() if col_clock else [None] * n
+        xs = pd.to_numeric(grp[col_coord_x], errors="coerce").tolist() if col_coord_x else [np.nan] * n
+        ys = pd.to_numeric(grp[col_coord_y], errors="coerce").tolist() if col_coord_y else [np.nan] * n
 
         home_team = (
             normalize_team(grp[col_home].dropna().iloc[0])
@@ -375,19 +394,19 @@ def extract_first_basket_features(
             if col_away and grp[col_away].notna().any()
             else ""
         )
-        game_date = str(grp[col_date].dropna().iloc[0]).strip() if col_date and grp[col_date].notna().any() else ""
+        game_date = _clean_str(grp[col_date].dropna().iloc[0]) if col_date and grp[col_date].notna().any() else ""
 
-        # Mapa local de team_id -> abreviatura NBA para el partido
         id_to_team = dict(ESPN_TEAM_ID_MAP)
         if col_home_id and grp[col_home_id].notna().any() and home_team:
             id_to_team[_clean_id_str(grp[col_home_id].dropna().iloc[0])] = home_team
         if col_away_id and grp[col_away_id].notna().any() and away_team:
             id_to_team[_clean_id_str(grp[col_away_id].dropna().iloc[0])] = away_team
 
-        raw_teams = grp[col_team].tolist() if col_team else [""] * len(grp)
-        raw_team_ids = grp[col_team_id].tolist() if col_team_id else [""] * len(grp)
+        raw_teams = grp[col_team].tolist() if col_team else [""] * n
+        raw_team_ids = grp[col_team_id].tolist() if col_team_id else [""] * n
+        raw_off_ids = grp[col_offense_team_id].tolist() if col_offense_team_id else [""] * n
         teams: list[str] = []
-        for idx_t in range(len(grp)):
+        for idx_t in range(n):
             tid_clean = _clean_id_str(raw_team_ids[idx_t]) if col_team_id else ""
             if tid_clean and tid_clean in id_to_team:
                 teams.append(id_to_team[tid_clean])
@@ -400,17 +419,9 @@ def extract_first_basket_features(
         away_seen_players: list[str] = []
 
         for idx, txt in enumerate(texts):
-            t_low = types[idx].lower()
             tm = teams[idx]
-            a1 = ath1[idx] or _extract_player_from_text(txt)
-            is_jump_row = (
-                "jump ball" in t_low
-                or "jumpball" in t_low
-                or "opening tip" in t_low
-                or "jump ball" in txt.lower()
-                or ("vs." in txt.lower() and idx <= 5)
-            )
-            if not is_jump_row and a1 and tm:
+            a1 = ath1[idx] or shooters[idx] or _extract_player_from_text(txt)
+            if not is_jump_flags[idx] and a1 and tm:
                 player_to_team[_norm_player_key(a1)] = tm
                 if tm == home_team and a1 not in home_seen_players and len(home_seen_players) < 5:
                     home_seen_players.append(a1)
@@ -451,11 +462,12 @@ def extract_first_basket_features(
             low = txt.lower()
             t_low = types[idx].lower()
             tm = teams[idx]
-            a1 = ath1[idx] or _extract_player_from_text(txt)
+            a1 = ath1[idx] or shooters[idx] or _extract_player_from_text(txt)
             is_sc = scoring[idx]
 
-            is_jump_row = (
-                "jump ball" in t_low
+            is_jump_row = bool(
+                is_jump_flags[idx]
+                or "jump ball" in t_low
                 or "jumpball" in t_low
                 or "opening tip" in t_low
                 or "jump ball" in low
@@ -465,14 +477,15 @@ def extract_first_basket_features(
             if is_jump_row and not seen_jump_event:
                 seen_jump_event = True
                 p1_txt, p2_txt, poss_txt = _extract_jump_details(txt)
-                jump_p1 = p1_txt or a1
-                jump_p2 = p2_txt
-                poss_player = poss_txt
+                jump_p1 = jb_winners[idx] or p1_txt or a1
+                jump_p2 = jb_losers[idx] or p2_txt
+                poss_player = jb_recoverers[idx] or poss_txt
                 if tm:
                     tip_winner_team = tm
 
-            if seen_jump_event and not is_jump_row and not first_poss_team and tm:
-                first_poss_team = tm
+            if seen_jump_event and not is_jump_row and not first_poss_team:
+                off_tm = normalize_team(raw_off_ids[idx]) if col_offense_team_id else ""
+                first_poss_team = off_tm or tm
 
             is_turnover = "turnover" in low or "bad pass" in low or "lost ball" in low
             is_shot_attempt = is_sc or any(
@@ -483,19 +496,21 @@ def extract_first_basket_features(
                 turnovers_before_fs += 1
 
             if not found_first_basket and is_shot_attempt:
-                resolved_team = tm or _lookup_team(player_to_team, a1)
+                off_tm = normalize_team(raw_off_ids[idx]) if col_offense_team_id else ""
+                resolved_team = tm or off_tm or _lookup_team(player_to_team, a1)
+                shooter_label = shooters[idx] or a1
                 if not seen_first_shot:
                     seen_first_shot = True
-                    first_shooter_name = a1
+                    first_shooter_name = shooter_label
                     first_shooter_team = resolved_team
 
                 if is_sc:
                     found_first_basket = True
-                    first_scorer_name = a1
+                    first_scorer_name = shooter_label
                     first_scorer_team = resolved_team
                     elapsed = _parse_clock_to_seconds_elapsed(clocks[idx])
                     seconds_to_fb = elapsed if elapsed is not None else np.nan
-                    shot_type = _classify_shot_type(txt, True)
+                    shot_type = _classify_shot_type(txt, True, is_ft_flags[idx])
                     is_ft_fb = shot_type == "free_throw"
                     shot_x = xs[idx]
                     shot_y = ys[idx]
@@ -578,7 +593,7 @@ def extract_first_basket_features(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Descarga masiva de PBP desde hoopR/SportsDataverse.")
-    parser.add_argument("--seasons", nargs="+", type=int, default=[2024, 2025, 2026])
+    parser.add_argument("--seasons", nargs="+", type=int, default=[2023, 2024, 2025, 2026])
     parser.add_argument("--raw-dir", type=Path, default=Path("datos/raw/hoopr"))
     parser.add_argument("--output", type=Path, default=Path("datos/first_basket_history.parquet"))
     parser.add_argument("--jumps-out", type=Path, default=Path("datos/processed/jumps.parquet"))
